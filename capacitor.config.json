@@ -1,5 +1,10 @@
+
 {
   "appId": "ly.abc.school",
   "appName": "ABC School",
-  "webDir": "www"
+  "webDir": "www",
+  "server": {
+    "url": "https://elhaponyabdo66-blip.github.io/abc-app/",
+    "cleartext": false
+  }
 }
