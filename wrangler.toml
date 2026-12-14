@@ -1,0 +1,13 @@
+
+name = "abc-ai"
+main = "worker.js"
+compatibility_date = "2026-12-15"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "abc-db"
+database_id = "d82c8eec-d66b-4ec1-9577-e3b9a5faea59"
+
+[[kv_namespaces]]
+binding = "LIMITS"
+id = "f4a4b73a352b4afb822042c910cc96ab"
