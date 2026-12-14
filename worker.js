@@ -1,0 +1,632 @@
+const MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
+const LIMIT = 4;
+const ITER = 5000;
+const TTL = 30 * 86400 * 1000;
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'content-type,authorization,x-uid',
+  'Access-Control-Allow-Methods': 'GET,POST,OPTIONS'
+};
+const J = (o, s = 200) => new Response(JSON.stringify(o), { status: s, headers: { ...CORS, 'content-type': 'application/json' } });
+const enc = new TextEncoder();
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
+const unhex = h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16)));
+const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const ub64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const rid = n => hex(crypto.getRandomValues(new Uint8Array(n)));
+const eq = (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; };
+const normU = s => String(s || '').trim().toLowerCase();
+const pub = u => ({ id: u.id, role: u.role, username: u.username, name: u.name, stage: u.stage, must_change: u.must_change });
+const ROLES = ['admin', 'teacher', 'student', 'parent'];
+
+async function pbk(pw, salt, iter) {
+  const k = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, k, 256);
+}
+async function hashPw(pw) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return { salt: hex(salt), hash: ITER + '$' + hex(await pbk(pw, salt, ITER)) };
+}
+async function checkPw(pw, u) {
+  const [it, h] = String(u.hash).split('$');
+  return eq(hex(await pbk(pw, unhex(u.salt), +it)), h);
+}
+const hmKey = env => crypto.subtle.importKey('raw', enc.encode(env.SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+async function mint(env, u) {
+  const p = b64u(enc.encode(JSON.stringify({ u: u.id, e: Date.now() + TTL })));
+  return p + '.' + b64u(await crypto.subtle.sign('HMAC', await hmKey(env), enc.encode(p)));
+}
+async function who(req, env) {
+  const t = (req.headers.get('authorization') || '').replace(/^Bearer /, '');
+  const [p, s] = t.split('.');
+  if (!p || !s) return null;
+  try {
+    if (!(await crypto.subtle.verify('HMAC', await hmKey(env), ub64u(s), enc.encode(p)))) return null;
+    const o = JSON.parse(new TextDecoder().decode(ub64u(p)));
+    if (!o.e || o.e < Date.now()) return null;
+    const u = await env.DB.prepare('SELECT id,role,username,name,stage,must_change,active FROM users WHERE id=?').bind(o.u).first();
+    return u && u.active ? u : null;
+  } catch (e) { return null; }
+}
+const gate = async (env, k, max) => parseInt((await env.LIMITS.get(k)) || '0', 10) >= max;
+const bump = async (env, k) => env.LIMITS.put(k, String(parseInt((await env.LIMITS.get(k)) || '0', 10) + 1), { expirationTtl: 900 });
+
+function checkNew(b) {
+  const un = normU(b.username), name = String(b.name || '').trim(), pw = String(b.password || '');
+  if (!/^[a-z0-9._-]{3,30}$/.test(un)) return 'اسم المستخدم: 3 إلى 30 حرفًا إنجليزيًا صغيرًا أو أرقامًا أو ( . _ - )';
+  if (name.length < 2 || name.length > 60) return 'الاسم من 2 إلى 60 حرفًا';
+  if (pw.length < 6 || pw.length > 64) return 'كلمة المرور من 6 إلى 64 حرفًا';
+  return '';
+}
+async function createUser(env, b, role, mustChange) {
+  const id = 'u' + rid(7), h = await hashPw(String(b.password));
+  const stage = Number.isInteger(+b.stage) && b.stage !== '' && b.stage !== null && b.stage !== undefined ? +b.stage : null;
+  await env.DB.prepare('INSERT INTO users (id,role,username,name,salt,hash,stage,phone,must_change,active,created) VALUES (?,?,?,?,?,?,?,?,?,1,?)')
+    .bind(id, role, normU(b.username), String(b.name).trim(), h.salt, h.hash, role === 'student' ? stage : null, String(b.phone || '').trim().slice(0, 30), mustChange, Date.now()).run();
+  return { id, role, username: normU(b.username), name: String(b.name).trim(), stage, must_change: mustChange };
+}
+
+export default {
+  async fetch(req, env) {
+    if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
+    const u = new URL(req.url), p = u.pathname, post = req.method === 'POST';
+    if (p === '/' && !post) return new Response('ok', { headers: CORS });
+    if (!env.DB || !env.SESSION_SECRET || !env.LIMITS) return J({ error: 'إعداد الخادم ناقص (DB أو SESSION_SECRET أو LIMITS)' }, 500);
+    try {
+      if (p === '/auth/setup' && post) return await setup(req, env);
+      if (p === '/auth/login' && post) return await login(req, env);
+      const me = await who(req, env);
+      if (!me) return J({ error: 'انتهت الجلسة، سجّل الدخول من جديد', auth: 1 }, 401);
+      if (p === '/me') return J({ user: pub(me) });
+      if (p === '/auth/change' && post) return await change(req, env, me);
+      if (p.startsWith('/admin/')) { if (me.role !== 'admin') return J({ error: 'للإدارة فقط' }, 403); return await admin(req, env, u, p); }
+      if (p === '/' && post) { if (me.role !== 'teacher' && me.role !== 'admin') return J({ error: 'للمعلمين فقط' }, 403); return await lesson(req, env, me); }
+      if (['/roster', '/att', '/grade', '/grade/del', '/student', '/children', '/alerts'].includes(p)) return await track(req, env, u, p, me);
+      if (['/lib', '/lib/item', '/lib/publish', '/lib/del', '/play'].includes(p)) return await libx(req, env, u, p, me);
+      if (['/ann', '/ann/post', '/ann/del', '/report'].includes(p)) return await school(req, env, u, p, me);
+      if (p === '/ask' && post) return await ask(req, env, me);
+      if (p.startsWith('/exam/')) return await exam(req, env, u, p, me);
+      return J({ error: 'مسار غير معروف' }, 404);
+    } catch (e) { return J({ error: String(e) }, 500); }
+  }
+};
+
+async function setup(req, env) {
+  const ip = req.headers.get('cf-connecting-ip') || 'x';
+  if (await gate(env, 'fs:' + ip, 6)) return J({ error: 'محاولات كثيرة. انتظر 15 دقيقة.' }, 429);
+  const b = await req.json();
+  if (!env.APP_CODE || b.code !== env.APP_CODE) { await bump(env, 'fs:' + ip); return J({ error: 'رمز الإعداد غير صحيح' }, 401); }
+  const c = await env.DB.prepare("SELECT COUNT(*) AS c FROM users WHERE role='admin'").first();
+  if (c.c > 0) return J({ error: 'تم إعداد المدرسة مسبقًا. سجّل الدخول.' }, 403);
+  const v = checkNew(b); if (v) return J({ error: v }, 400);
+  const user = await createUser(env, b, 'admin', 0);
+  return J({ token: await mint(env, user), user });
+}
+async function login(req, env) {
+  const b = await req.json(), un = normU(b.username);
+  if (await gate(env, 'f:' + un, 8)) return J({ error: 'محاولات كثيرة. انتظر 15 دقيقة ثم أعد المحاولة.' }, 429);
+  const row = await env.DB.prepare('SELECT * FROM users WHERE username=?').bind(un).first();
+  const ok = row && row.active && await checkPw(String(b.password || ''), row);
+  if (!ok) { await bump(env, 'f:' + un); return J({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة' }, 401); }
+  return J({ token: await mint(env, row), user: pub(row) });
+}
+async function change(req, env, me) {
+  const b = await req.json(), pw = String(b.password || '');
+  if (pw.length < 6 || pw.length > 64) return J({ error: 'كلمة المرور من 6 إلى 64 حرفًا' }, 400);
+  const row = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(me.id).first();
+  if (!(await checkPw(String(b.old || ''), row))) return J({ error: 'كلمة المرور الحالية غير صحيحة' }, 401);
+  const h = await hashPw(pw);
+  await env.DB.prepare('UPDATE users SET salt=?,hash=?,must_change=0 WHERE id=?').bind(h.salt, h.hash, me.id).run();
+  return J({ ok: true, user: { ...pub(me), must_change: 0 } });
+}
+async function admin(req, env, u, p) {
+  if (p === '/admin/users' && req.method === 'GET') {
+    const us = (await env.DB.prepare('SELECT id,role,username,name,stage,phone,active,must_change,created FROM users ORDER BY created DESC LIMIT 500').all()).results;
+    const ls = (await env.DB.prepare('SELECT parent_id,student_id FROM links').all()).results;
+    const by = {}; us.forEach(x => by[x.id] = x);
+    us.forEach(x => { if (x.role === 'parent') x.children = ls.filter(l => l.parent_id === x.id && by[l.student_id]).map(l => ({ id: l.student_id, name: by[l.student_id].name })); });
+    return J({ users: us });
+  }
+  if (req.method !== 'POST') return J({ error: 'مسار غير معروف' }, 404);
+  const b = await req.json();
+  if (p === '/admin/user') {
+    if (!ROLES.includes(b.role)) return J({ error: 'نوع الحساب غير صحيح' }, 400);
+    const v = checkNew(b); if (v) return J({ error: v }, 400);
+    if (await env.DB.prepare('SELECT 1 AS x FROM users WHERE username=?').bind(normU(b.username)).first()) return J({ error: 'اسم المستخدم مستخدم من قبل' }, 409);
+    return J({ user: await createUser(env, b, b.role, 1) });
+  }
+  if (p === '/admin/reset') {
+    const pw = String(b.password || ''); if (pw.length < 6 || pw.length > 64) return J({ error: 'كلمة المرور من 6 إلى 64 حرفًا' }, 400);
+    const h = await hashPw(pw);
+    await env.DB.prepare('UPDATE users SET salt=?,hash=?,must_change=1 WHERE id=?').bind(h.salt, h.hash, String(b.id)).run();
+    return J({ ok: true });
+  }
+  if (p === '/admin/active') {
+    const me = await who(req, env);
+    if (String(b.id) === me.id) return J({ error: 'لا يمكنك تعطيل حسابك' }, 400);
+    await env.DB.prepare('UPDATE users SET active=? WHERE id=?').bind(b.active ? 1 : 0, String(b.id)).run();
+    return J({ ok: true });
+  }
+  if (p === '/admin/link') {
+    const pa = await env.DB.prepare('SELECT role FROM users WHERE id=?').bind(String(b.parent)).first();
+    const st = await env.DB.prepare('SELECT role FROM users WHERE id=?').bind(String(b.student)).first();
+    if (!pa || pa.role !== 'parent' || !st || st.role !== 'student') return J({ error: 'اختر ولي أمر وطالبًا' }, 400);
+    if (b.on === false) await env.DB.prepare('DELETE FROM links WHERE parent_id=? AND student_id=?').bind(String(b.parent), String(b.student)).run();
+    else await env.DB.prepare('INSERT OR IGNORE INTO links (parent_id,student_id) VALUES (?,?)').bind(String(b.parent), String(b.student)).run();
+    return J({ ok: true });
+  }
+  if (p === '/admin/edit') {
+    const row = await env.DB.prepare('SELECT id,role FROM users WHERE id=?').bind(String(b.id)).first();
+    if (!row) return J({ error: 'الحساب غير موجود' }, 404);
+    const name = b.name === undefined ? null : String(b.name).trim();
+    if (name !== null && (name.length < 2 || name.length > 60)) return J({ error: 'الاسم من 2 إلى 60 حرفًا' }, 400);
+    const stage = row.role === 'student' && b.stage !== undefined && b.stage !== null && b.stage !== '' && Number.isInteger(+b.stage) ? +b.stage : null;
+    const phone = b.phone === undefined ? null : String(b.phone).trim().slice(0, 30);
+    await env.DB.prepare('UPDATE users SET name=COALESCE(?,name), stage=COALESCE(?,stage), phone=COALESCE(?,phone) WHERE id=?').bind(name, stage, phone, row.id).run();
+    return J({ ok: true });
+  }
+  return J({ error: 'مسار غير معروف' }, 404);
+}
+
+async function lesson(req, env, me) {
+  const base = 'https://generativelanguage.googleapis.com/v1beta/';
+  const day = new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 10);
+  const kk = 'u:' + me.id + ':' + day;
+  const used = parseInt((await env.LIMITS.get(kk)) || '0', 10);
+  if (used >= LIMIT) return J({ error: 'استهلكت تحضيراتك اليومية (' + LIMIT + '). جرّب غدًا.', left: 0 }, 429);
+  const b = await req.json();
+  const parts = [{ text: b.prompt }];
+  if (b.image) parts.push({ inline_data: { mime_type: b.mime || 'image/jpeg', data: b.image } });
+  const list = env.MODEL ? [env.MODEL, ...MODELS] : MODELS;
+  let text = '', err = '';
+  for (const m of list) {
+    try {
+      const r = await fetch(base + 'models/' + m + ':generateContent', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } }),
+        signal: AbortSignal.timeout(35000)
+      });
+      const d = await r.json();
+      const t = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
+      if (r.ok && t) { text = t; break; }
+      err = d.error?.message || ('status ' + r.status);
+      if (!r.ok && ![429, 500, 502, 503, 504].includes(r.status)) break;
+    } catch (e) { err = String(e); }
+  }
+  if (!text) return J({ error: err || 'لا يوجد رد' });
+  await env.LIMITS.put(kk, String(used + 1), { expirationTtl: 172800 });
+  return J({ text, left: LIMIT - used - 1 });
+}
+
+async function newCode(env) {
+  for (let i = 0; i < 8; i++) {
+    const c = String(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000);
+    if (!(await env.LIMITS.get('exam:' + c))) return c;
+  }
+  throw new Error('code');
+}
+const isT = me => me.role === 'teacher' || me.role === 'admin';
+
+async function exam(req, env, u, p, me) {
+  const K = env.LIMITS;
+  if (p === '/exam/publish' && req.method === 'POST') {
+    if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
+    const e = (await req.json()).exam;
+    if (!e || !Array.isArray(e.questions) || !e.questions.length || e.questions.length > 50) return J({ error: 'امتحان غير صالح (من 1 إلى 50 سؤالًا)' }, 400);
+    const code = await newCode(env);
+    const pubx = {
+      title: String(e.title || 'امتحان').slice(0, 100),
+      duration: Math.min(Math.max(+e.duration || 30, 5), 240),
+      settings: e.settings || {},
+      created: Date.now(),
+      questions: e.questions.map(q => ({ id: q.id, type: q.type, pts: +q.pts || 1, v: q.v.map(v => ({ q: v.q, options: v.options })) }))
+    };
+    const key = {};
+    e.questions.forEach(q => { key[q.id] = q.v.map(v => v.a == null ? null : v.a); });
+    await K.put('exam:' + code, JSON.stringify({ pub: pubx, key, owner: me.id }), { expirationTtl: 60 * 86400 });
+    return J({ code });
+  }
+  if (p === '/exam/join' && req.method === 'POST') {
+    if (me.role !== 'student') return J({ error: 'الدخول للامتحان بحساب طالب' }, 403);
+    const code = String((await req.json()).code || '').trim();
+    if (!/^\d{6}$/.test(code)) return J({ error: 'أدخل رمز الامتحان' }, 400);
+    const raw = await K.get('exam:' + code);
+    if (!raw) return J({ error: 'رمز الامتحان غير موجود' }, 404);
+    const ex = JSON.parse(raw);
+    if (await K.get('res:' + code + ':' + me.id)) return J({ error: 'سبق أن أنهيت هذا الامتحان' }, 409);
+    let att = JSON.parse((await K.get('att:' + code + ':' + me.id)) || 'null');
+    if (!att) {
+      if (await K.get('closed:' + code)) return J({ error: 'هذا الامتحان مغلق' }, 403);
+      att = { id: rid(8), seed: Math.floor(Math.random() * 2147483647), start: Date.now(), name: me.name };
+      await K.put('att:' + code + ':' + me.id, JSON.stringify(att), { expirationTtl: 60 * 86400, metadata: { n: me.name, st: att.start } });
+    }
+    const left = ex.pub.duration * 60000 - (Date.now() - att.start);
+    return J({ exam: ex.pub, seed: att.seed, attemptId: att.id, leftMs: Math.max(0, left), name: att.name });
+  }
+  if (p === '/exam/submit' && req.method === 'POST') {
+    if (me.role !== 'student') return J({ error: 'للطلاب فقط' }, 403);
+    const b = await req.json();
+    const code = String(b.code || '');
+    const raw = await K.get('exam:' + code);
+    if (!raw) return J({ error: 'الامتحان غير موجود' }, 404);
+    const att = JSON.parse((await K.get('att:' + code + ':' + me.id)) || 'null');
+    if (!att || att.id !== b.attemptId) return J({ error: 'جلسة غير صالحة' }, 403);
+    if (await K.get('res:' + code + ':' + me.id)) return J({ error: 'تم التسليم مسبقًا' }, 409);
+    const ex = JSON.parse(raw);
+    const byId = {};
+    (Array.isArray(b.answers) ? b.answers.slice(0, 50) : []).forEach(a => { if (a && a.id) byId[a.id] = a; });
+    let score = 0, max = 0, essayMax = 0;
+    const ans = [], essay = {};
+    ex.pub.questions.forEach(q => {
+      const a = byId[q.id] || {};
+      const vi = Math.max(0, Math.min(q.v.length - 1, +a.vi || 0));
+      const ms = Math.min(+a.ms || 0, 99999999);
+      if (q.type === 'essay') { essay[q.id] = String(a.a || '').slice(0, 2000); ans.push({ vi, a: 'e', ms }); return; }
+      max += q.pts;
+      const k = ex.key[q.id] ? ex.key[q.id][vi] : null;
+      const ok = a.a !== undefined && a.a !== null && a.a === k;
+      if (ok) score += q.pts;
+      ans.push({ vi, a: a.a == null ? '-' : (typeof a.a === 'boolean' ? (a.a ? 1 : 0) : a.a), ms });
+    });
+    ex.pub.questions.forEach(q => { if (q.type === 'essay') essayMax += q.pts; });
+    const late = Date.now() - att.start > ex.pub.duration * 60000 + 30000;
+    const lg = b.log || {};
+    const ex2 = (Array.isArray(lg.exits) ? lg.exits : []).slice(0, 30).map(x => Math.round((+x || 0) / 1000));
+    const meta = {
+      n: att.name, u: me.id, s: score, m: max, e: essayMax, st: att.start, en: Date.now(), l: late ? 1 : 0,
+      x: ex2.length, aw: Math.round((+lg.away || 0) / 1000), p: Math.min(+lg.paste || 0, 99), r: String(b.reason || '').slice(0, 12),
+      a: ans.map(x => x.vi + '.' + x.a).join(','), t: ans.map(x => Math.round(x.ms / 1000)).join(',')
+    };
+    await K.put('res:' + code + ':' + me.id, JSON.stringify({ essay, exits: ex2 }), { expirationTtl: 60 * 86400, metadata: meta });
+    if (max > 0) {
+      try {
+        await env.DB.prepare("INSERT INTO grades (id,student_id,subject,title,score,max,day,src,by_id,ts) VALUES (?,?,NULL,?,?,?,?,'exam',NULL,?)")
+          .bind('g' + rid(7), me.id, ex.pub.title, score, max, dayNow(), Date.now()).run();
+      } catch (e) { }
+    }
+    const show = !!(ex.pub.settings && ex.pub.settings.showResult);
+    return J(show ? { done: true, score, max, essayMax } : { done: true });
+  }
+  const code = u.searchParams.get('code') || '';
+  const raw = await K.get('exam:' + code);
+  if (p === '/exam/results' && req.method === 'GET') {
+    if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
+    if (!raw) return J({ error: 'الامتحان غير موجود' }, 404);
+    const ex = JSON.parse(raw);
+    if (me.role !== 'admin' && ex.owner !== me.id) return J({ error: 'هذا الامتحان ليس لك' }, 403);
+    const rl = await K.list({ prefix: 'res:' + code + ':', limit: 1000 });
+    const al = await K.list({ prefix: 'att:' + code + ':', limit: 1000 });
+    const done = new Set(rl.keys.map(k => k.name.slice(('res:' + code + ':').length)));
+    const inProgress = al.keys.filter(k => !done.has(k.name.slice(('att:' + code + ':').length))).map(k => k.metadata || {});
+    return J({
+      title: ex.pub.title, duration: ex.pub.duration, settings: ex.pub.settings, questions: ex.pub.questions, key: ex.key,
+      closed: !!(await K.get('closed:' + code)),
+      results: rl.keys.map(k => k.metadata || {}), inProgress
+    });
+  }
+  if (p === '/exam/result' && req.method === 'GET') {
+    if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
+    if (!raw) return J({ error: 'الامتحان غير موجود' }, 404);
+    const ex = JSON.parse(raw);
+    if (me.role !== 'admin' && ex.owner !== me.id) return J({ error: 'هذا الامتحان ليس لك' }, 403);
+    const name = u.searchParams.get('name') || '';
+    const rl = await K.list({ prefix: 'res:' + code + ':', limit: 1000 });
+    const hit = rl.keys.find(k => (k.metadata || {}).n === name);
+    const v = hit ? await K.get(hit.name) : null;
+    return v ? J(JSON.parse(v)) : J({ error: 'غير موجود' }, 404);
+  }
+  if (p === '/exam/close' && req.method === 'POST') {
+    if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
+    const c = String((await req.json()).code || '');
+    const r2 = await K.get('exam:' + c);
+    if (!r2) return J({ error: 'الامتحان غير موجود' }, 404);
+    const ex = JSON.parse(r2);
+    if (me.role !== 'admin' && ex.owner !== me.id) return J({ error: 'هذا الامتحان ليس لك' }, 403);
+    await K.put('closed:' + c, '1', { expirationTtl: 60 * 86400 });
+    return J({ closed: true });
+  }
+  return J({ error: 'مسار غير معروف' }, 404);
+}
+
+const dayNow = () => new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 10);
+const dayAgo = n => new Date(Date.now() + 2 * 3600 * 1000 - n * 86400000).toISOString().slice(0, 10);
+const okDay = x => /^\d{4}-\d{2}-\d{2}$/.test(String(x)) && !isNaN(Date.parse(x));
+const staff = me => me.role === 'teacher' || me.role === 'admin';
+const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+
+function alertsFor(att, grades) {
+  const out = [], from = dayAgo(30);
+  const a30 = att.filter(x => x.day >= from), n = a30.length;
+  const ab = a30.filter(x => x.status === 'a').length, la = a30.filter(x => x.status === 'l').length;
+  if (ab >= 3 && n >= 5 && ab / n >= 0.2) out.push({ k: 'abs', t: 'غياب متكرر: ' + ab + ' أيام من ' + n + ' في آخر 30 يومًا' });
+  if (la >= 4) out.push({ k: 'late', t: 'تأخر متكرر: ' + la + ' مرات في آخر 30 يومًا' });
+  const pc = grades.filter(g => g.max > 0).map(g => g.score * 100 / g.max);
+  if (pc.length >= 2 && mean(pc.slice(0, 5)) < 50) out.push({ k: 'low', t: 'مستوى منخفض: متوسط آخر الدرجات ' + Math.round(mean(pc.slice(0, 5))) + '%' });
+  if (pc.length >= 6) {
+    const r = mean(pc.slice(0, 3)), o = mean(pc.slice(3, 6));
+    if (o - r >= 15) out.push({ k: 'drop', t: 'تراجع في الدرجات: من ' + Math.round(o) + '% إلى ' + Math.round(r) + '%' });
+  }
+  return out;
+}
+
+async function track(req, env, u, p, me) {
+  const get = req.method === 'GET', db = env.DB;
+  if (p === '/children') {
+    if (me.role !== 'parent') return J({ error: 'لأولياء الأمور فقط' }, 403);
+    const r = await db.prepare('SELECT u.id,u.name,u.stage FROM links l JOIN users u ON u.id=l.student_id WHERE l.parent_id=? AND u.active=1 ORDER BY u.name').bind(me.id).all();
+    return J({ children: r.results });
+  }
+  if (p === '/student' && get) {
+    const id = u.searchParams.get('id') || (me.role === 'student' ? me.id : '');
+    let ok = staff(me) || (me.role === 'student' && id === me.id);
+    if (!ok && me.role === 'parent') ok = !!(await db.prepare('SELECT 1 AS x FROM links WHERE parent_id=? AND student_id=?').bind(me.id, id).first());
+    if (!ok) return J({ error: 'غير مسموح' }, 403);
+    const st = await db.prepare("SELECT id,name,stage,username FROM users WHERE id=? AND role='student'").bind(id).first();
+    if (!st) return J({ error: 'الطالب غير موجود' }, 404);
+    const att = (await db.prepare('SELECT day,status FROM attendance WHERE student_id=? ORDER BY day DESC LIMIT 120').bind(id).all()).results;
+    const grades = (await db.prepare('SELECT id,subject,title,score,max,day,src FROM grades WHERE student_id=? ORDER BY day DESC, ts DESC LIMIT 100').bind(id).all()).results;
+    let play = null;
+    try { play = await playStats(db, id); } catch (e) { }
+    return J({ user: st, att, grades, alerts: alertsFor(att, grades), play });
+  }
+  if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
+  if (p === '/roster' && get) {
+    const stage = u.searchParams.get('stage');
+    const r = stage === null || stage === ''
+      ? await db.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 ORDER BY name LIMIT 500").all()
+      : await db.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 AND stage=? ORDER BY name LIMIT 500").bind(+stage).all();
+    return J({ students: r.results });
+  }
+  if (p === '/att' && get) {
+    const day = u.searchParams.get('day') || dayNow(), stage = +u.searchParams.get('stage');
+    if (!okDay(day)) return J({ error: 'تاريخ غير صحيح' }, 400);
+    const sts = (await db.prepare("SELECT id,name FROM users WHERE role='student' AND active=1 AND stage=? ORDER BY name LIMIT 500").bind(stage).all()).results;
+    const ms = (await db.prepare('SELECT student_id,status,note FROM attendance WHERE day=?').bind(day).all()).results;
+    const by = {}; ms.forEach(m => by[m.student_id] = m);
+    return J({ day, students: sts.map(s => ({ id: s.id, name: s.name, status: by[s.id] ? by[s.id].status : null, note: by[s.id] ? by[s.id].note : '' })) });
+  }
+  if (p === '/att' && req.method === 'POST') {
+    const b = await req.json();
+    if (!okDay(b.day)) return J({ error: 'تاريخ غير صحيح' }, 400);
+    const list = (Array.isArray(b.marks) ? b.marks : []).slice(0, 300).filter(m => m && ['p', 'a', 'l', 'e'].includes(m.s));
+    if (!list.length) return J({ error: 'لا توجد بيانات' }, 400);
+    const known = new Set((await db.prepare("SELECT id FROM users WHERE role='student'").all()).results.map(x => x.id));
+    const sql = 'INSERT INTO attendance (student_id,day,status,note,by_id,ts) VALUES (?,?,?,?,?,?) ON CONFLICT(student_id,day) DO UPDATE SET status=excluded.status,note=excluded.note,by_id=excluded.by_id,ts=excluded.ts';
+    const now = Date.now(), ok = list.filter(m => known.has(String(m.id)));
+    if (ok.length) await db.batch(ok.map(m => db.prepare(sql).bind(String(m.id), b.day, m.s, String(m.note || '').slice(0, 100), me.id, now)));
+    return J({ saved: ok.length });
+  }
+  if (p === '/grade' && req.method === 'POST') {
+    const b = await req.json();
+    const score = +b.score, max = +b.max, title = String(b.title || '').trim().slice(0, 60);
+    const day = b.day ? String(b.day) : dayNow();
+    if (!title || !isFinite(score) || !isFinite(max) || max <= 0 || max > 1000 || score < 0 || score > max) return J({ error: 'تحقق من العنوان والدرجة والدرجة العظمى' }, 400);
+    if (!okDay(day)) return J({ error: 'تاريخ غير صحيح' }, 400);
+    const st = await db.prepare("SELECT id FROM users WHERE id=? AND role='student'").bind(String(b.student)).first();
+    if (!st) return J({ error: 'اختر طالبًا' }, 400);
+    const sub = Number.isInteger(+b.subject) && b.subject !== null && b.subject !== '' ? +b.subject : null;
+    const id = 'g' + rid(7);
+    await db.prepare('INSERT INTO grades (id,student_id,subject,title,score,max,day,src,by_id,ts) VALUES (?,?,?,?,?,?,?,NULL,?,?)').bind(id, st.id, sub, title, score, max, day, me.id, Date.now()).run();
+    return J({ id });
+  }
+  if (p === '/grade/del' && req.method === 'POST') {
+    const b = await req.json();
+    const g = await db.prepare('SELECT id,src,by_id FROM grades WHERE id=?').bind(String(b.id)).first();
+    if (!g) return J({ error: 'غير موجود' }, 404);
+    if (me.role !== 'admin' && (g.src || g.by_id !== me.id)) return J({ error: 'لا يمكنك حذف هذه الدرجة' }, 403);
+    await db.prepare('DELETE FROM grades WHERE id=?').bind(g.id).run();
+    return J({ ok: true });
+  }
+  if (p === '/alerts' && get) return J({ list: await alertList(db) });
+  return J({ error: 'مسار غير معروف' }, 404);
+}
+
+const dayShift = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+const CAP = { cards: 1, quiz: 3, match: 2 };
+
+async function playStats(db, id) {
+  const rows = (await db.prepare('SELECT lib_id,game,score,max,pts,day FROM play WHERE student_id=? ORDER BY day DESC LIMIT 1000').bind(id).all()).results;
+  const total = rows.reduce((s, r) => s + r.pts, 0);
+  const days = [...new Set(rows.map(r => r.day))];
+  const has = new Set(days);
+  let streak = 0, d = dayNow();
+  if (!has.has(d)) d = dayShift(d, -1);
+  while (has.has(d)) { streak++; d = dayShift(d, -1); }
+  let best = 0, run = 0, prev = null;
+  [...days].sort().forEach(x => { run = prev && dayShift(prev, 1) === x ? run + 1 : 1; prev = x; if (run > best) best = run; });
+  const badges = [];
+  if (rows.length >= 1) badges.push('first');
+  if (total >= 100) badges.push('p100');
+  if (total >= 500) badges.push('p500');
+  if (total >= 1000) badges.push('p1000');
+  if (best >= 3) badges.push('s3');
+  if (best >= 7) badges.push('s7');
+  if (rows.some(r => r.game === 'quiz' && r.max > 0 && r.score === r.max)) badges.push('perfect');
+  if (new Set(rows.map(r => r.lib_id)).size >= 5) badges.push('explorer');
+  if (new Set(rows.map(r => r.game)).size >= 3) badges.push('all3');
+  return { total, level: Math.floor(total / 100) + 1, streak, best, badges, plays: rows.length };
+}
+
+function cleanPlan(p, withQ) {
+  const arr = (a, n) => (Array.isArray(a) ? a : []).slice(0, n);
+  const str = (x, n) => String(x == null ? '' : x).slice(0, n);
+  const out = {
+    concepts: arr(p.concepts, 30).map(c => ({ term: str(c && c.term, 80), meaning: str(c && c.meaning, 300) })).filter(c => c.term && c.meaning),
+    explanation: arr(p.explanation, 20).map(x => str(x, 500)),
+    summary: arr(p.summary, 10).map(x => str(x, 300)),
+    flow: arr(p.flow, 10).map(x => str(x, 80))
+  };
+  if (withQ !== false) {
+    const q = p.questions || {};
+    out.questions = {
+      mcq: arr(q.mcq, 20).filter(m => m && m.q && Array.isArray(m.options) && m.options.length >= 2 && Number.isInteger(m.answer) && m.answer >= 0 && m.answer < m.options.length)
+        .map(m => ({ q: str(m.q, 300), options: m.options.slice(0, 6).map(o => str(o, 150)), answer: m.answer })),
+      tf: arr(q.tf, 20).filter(m => m && m.q && typeof m.answer === 'boolean').map(m => ({ q: str(m.q, 300), answer: m.answer }))
+    };
+  }
+  return out;
+}
+
+async function libx(req, env, u, p, me) {
+  const db = env.DB, get = req.method === 'GET';
+  if (me.role === 'parent') return J({ error: 'غير متاح لولي الأمر' }, 403);
+  if (p === '/lib' && get) {
+    let stage = u.searchParams.get('stage');
+    if (me.role === 'student') { if (me.stage === null || me.stage === undefined) return J({ list: [] }); stage = String(me.stage); }
+    const base = 'SELECT l.id,l.stage,l.subject,l.title,l.ts,u.name AS owner FROM lib l LEFT JOIN users u ON u.id=l.owner';
+    const r = stage === null || stage === ''
+      ? await db.prepare(base + ' ORDER BY l.ts DESC LIMIT 100').all()
+      : await db.prepare(base + ' WHERE l.stage=? ORDER BY l.ts DESC LIMIT 100').bind(+stage).all();
+    return J({ list: r.results });
+  }
+  if (p === '/lib/item' && get) {
+    const it = await db.prepare('SELECT id,owner,stage,subject,title,lang,plan FROM lib WHERE id=?').bind(String(u.searchParams.get('id') || '')).first();
+    if (!it) return J({ error: 'الدرس غير موجود' }, 404);
+    if (me.role === 'student' && it.stage !== me.stage) return J({ error: 'هذا الدرس ليس لصفك' }, 403);
+    return J({ item: { id: it.id, stage: it.stage, subject: it.subject, title: it.title, lang: it.lang, plan: JSON.parse(it.plan) } });
+  }
+  if (p === '/play' && req.method === 'POST') {
+    if (me.role !== 'student') return J({ error: 'للطلاب فقط' }, 403);
+    const b = await req.json();
+    const game = String(b.game), score = Math.round(+b.score), max = Math.round(+b.max);
+    if (!CAP[game] || !isFinite(score) || !isFinite(max) || max < 1 || max > 50 || score < 0 || score > max) return J({ error: 'بيانات غير صحيحة' }, 400);
+    const it = await db.prepare('SELECT id,stage FROM lib WHERE id=?').bind(String(b.lib)).first();
+    if (!it || it.stage !== me.stage) return J({ error: 'الدرس غير متاح' }, 403);
+    const before = await playStats(db, me.id), day = dayNow();
+    const c = await db.prepare('SELECT COUNT(*) AS c FROM play WHERE student_id=? AND lib_id=? AND game=? AND day=? AND pts>0').bind(me.id, it.id, game, day).first();
+    let pts = game === 'cards' ? 5 : game === 'quiz' ? Math.round(score / max * 20) : Math.round(score / max * 15);
+    if (c.c >= CAP[game]) pts = 0;
+    await db.prepare('INSERT INTO play (id,student_id,lib_id,game,score,max,pts,day,ts) VALUES (?,?,?,?,?,?,?,?,?)').bind('y' + rid(7), me.id, it.id, game, score, max, pts, day, Date.now()).run();
+    const after = await playStats(db, me.id);
+    return J({ pts, capped: c.c >= CAP[game], stats: after, newBadges: after.badges.filter(x => !before.badges.includes(x)) });
+  }
+  if (me.role !== 'teacher' && me.role !== 'admin') return J({ error: 'للمعلمين فقط' }, 403);
+  if (p === '/lib/publish' && req.method === 'POST') {
+    const b = await req.json();
+    const stage = Number.isInteger(+b.stage) ? +b.stage : -1;
+    if (stage < 0 || stage > 40 || !b.plan || typeof b.plan !== 'object') return J({ error: 'بيانات غير صحيحة' }, 400);
+    const plan = cleanPlan(b.plan, b.withQ);
+    if (!plan.explanation.length && !plan.concepts.length) return J({ error: 'الدرس فارغ' }, 400);
+    const title = String(b.title || '').trim().slice(0, 100) || 'درس';
+    const sub = Number.isInteger(+b.subject) && b.subject !== null && b.subject !== '' ? +b.subject : null;
+    const id = 'l' + rid(7);
+    await db.prepare('INSERT INTO lib (id,owner,stage,subject,title,lang,plan,ts) VALUES (?,?,?,?,?,?,?,?)').bind(id, me.id, stage, sub, title, String(b.lang || '').slice(0, 8), JSON.stringify(plan), Date.now()).run();
+    return J({ id });
+  }
+  if (p === '/lib/del' && req.method === 'POST') {
+    const b = await req.json();
+    const it = await db.prepare('SELECT id,owner FROM lib WHERE id=?').bind(String(b.id)).first();
+    if (!it) return J({ error: 'غير موجود' }, 404);
+    if (me.role !== 'admin' && it.owner !== me.id) return J({ error: 'ليس درسك' }, 403);
+    await db.prepare('DELETE FROM lib WHERE id=?').bind(it.id).run();
+    return J({ ok: true });
+  }
+  return J({ error: 'مسار غير معروف' }, 404);
+}
+
+async function alertList(db) {
+  const sts = (await db.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 LIMIT 500").all()).results;
+  const at = (await db.prepare('SELECT student_id,day,status FROM attendance WHERE day>=?').bind(dayAgo(30)).all()).results;
+  const gr = (await db.prepare('SELECT student_id,score,max,day,ts FROM grades WHERE day>=? ORDER BY day DESC, ts DESC LIMIT 5000').bind(dayAgo(90)).all()).results;
+  const A = {}, G = {};
+  at.forEach(x => (A[x.student_id] = A[x.student_id] || []).push({ day: x.day, status: x.status }));
+  gr.forEach(x => (G[x.student_id] = G[x.student_id] || []).push(x));
+  const out = [];
+  sts.forEach(s => { const al = alertsFor(A[s.id] || [], G[s.id] || []); if (al.length) out.push({ id: s.id, name: s.name, stage: s.stage, alerts: al }); });
+  out.sort((a, b) => b.alerts.length - a.alerts.length);
+  return out;
+}
+
+async function school(req, env, u, p, me) {
+  const db = env.DB, get = req.method === 'GET';
+  if (p === '/ann' && get) {
+    const base = 'SELECT a.id,a.stage,a.title,a.body,a.ts,u.name AS author FROM ann a LEFT JOIN users u ON u.id=a.author';
+    let rows;
+    if (me.role === 'student') {
+      rows = (await db.prepare(base + ' WHERE a.stage IS NULL OR a.stage=? ORDER BY a.ts DESC LIMIT 50').bind(me.stage === undefined ? null : me.stage).all()).results;
+    } else if (me.role === 'parent') {
+      const st = (await db.prepare('SELECT DISTINCT u.stage AS stage FROM links l JOIN users u ON u.id=l.student_id WHERE l.parent_id=? AND u.stage IS NOT NULL').bind(me.id).all()).results.map(x => x.stage);
+      rows = (await db.prepare(base + ' WHERE a.stage IS NULL' + (st.length ? ' OR a.stage IN (' + st.map(() => '?').join(',') + ')' : '') + ' ORDER BY a.ts DESC LIMIT 50').bind(...st).all()).results;
+    } else {
+      rows = (await db.prepare(base + ' ORDER BY a.ts DESC LIMIT 50').all()).results;
+    }
+    return J({ list: rows });
+  }
+  if (p === '/ann/post' && req.method === 'POST') {
+    if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
+    const b = await req.json();
+    const title = String(b.title || '').trim().slice(0, 100), body = String(b.body || '').trim().slice(0, 1500);
+    if (title.length < 2 || !body) return J({ error: 'اكتب عنوانًا ونصًا للإعلان' }, 400);
+    const stage = b.stage === null || b.stage === undefined || b.stage === '' ? null : (Number.isInteger(+b.stage) && +b.stage >= 0 && +b.stage <= 40 ? +b.stage : -1);
+    if (stage === -1) return J({ error: 'صف غير صحيح' }, 400);
+    const id = 'a' + rid(7);
+    await db.prepare('INSERT INTO ann (id,author,stage,title,body,ts) VALUES (?,?,?,?,?,?)').bind(id, me.id, stage, title, body, Date.now()).run();
+    return J({ id });
+  }
+  if (p === '/ann/del' && req.method === 'POST') {
+    if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
+    const b = await req.json();
+    const a = await db.prepare('SELECT id,author FROM ann WHERE id=?').bind(String(b.id)).first();
+    if (!a) return J({ error: 'غير موجود' }, 404);
+    if (me.role !== 'admin' && a.author !== me.id) return J({ error: 'ليس إعلانك' }, 403);
+    await db.prepare('DELETE FROM ann WHERE id=?').bind(a.id).run();
+    return J({ ok: true });
+  }
+  if (p === '/report' && get) {
+    if (me.role !== 'admin') return J({ error: 'للإدارة فقط' }, 403);
+    const out = {}, q = async (sql, ...a) => (await db.prepare(sql).bind(...a).all()).results;
+    out.users = await q('SELECT role, COUNT(*) AS c FROM users WHERE active=1 GROUP BY role');
+    const tryq = async (k, f, d) => { try { out[k] = await f(); } catch (e) { out[k] = d; } };
+    await tryq('attToday', () => q('SELECT u.stage AS stage, a.status AS status, COUNT(*) AS c FROM attendance a JOIN users u ON u.id=a.student_id WHERE a.day=? GROUP BY u.stage, a.status', dayNow()), []);
+    await tryq('att7', () => q('SELECT status, COUNT(*) AS c FROM attendance WHERE day>=? GROUP BY status', dayAgo(6)), []);
+    await tryq('grades', () => q('SELECT u.stage AS stage, AVG(g.score*100.0/g.max) AS avg, COUNT(*) AS n FROM grades g JOIN users u ON u.id=g.student_id WHERE g.max>0 AND g.day>=? GROUP BY u.stage ORDER BY u.stage', dayAgo(90)), []);
+    await tryq('top', () => q('SELECT u.name AS name, u.stage AS stage, SUM(p.pts) AS pts FROM play p JOIN users u ON u.id=p.student_id GROUP BY p.student_id ORDER BY pts DESC LIMIT 5'), []);
+    await tryq('lessons', async () => (await db.prepare('SELECT COUNT(*) AS c FROM lib').first()).c, null);
+    await tryq('alerts', async () => (await alertList(db)).length, null);
+    return J(out);
+  }
+  return J({ error: 'مسار غير معروف' }, 404);
+}
+
+async function ask(req, env, me) {
+  if (me.role === 'parent') return J({ error: 'غير متاح' }, 403);
+  const db = env.DB, b = await req.json();
+  const q = String(b.q || '').trim().slice(0, 300);
+  if (q.length < 2) return J({ error: 'اكتب سؤالك' }, 400);
+  const lim = me.role === 'student' ? 10 : 30, kk = 'q:' + me.id + ':' + dayNow();
+  const used = parseInt((await env.LIMITS.get(kk)) || '0', 10);
+  if (used >= lim) return J({ error: 'استهلكت أسئلتك اليومية (' + lim + '). جرّب غدًا.', left: 0 }, 429);
+  const it = await db.prepare('SELECT id,stage,title,plan FROM lib WHERE id=?').bind(String(b.lib)).first();
+  if (!it) return J({ error: 'الدرس غير موجود' }, 404);
+  if (me.role === 'student' && it.stage !== me.stage) return J({ error: 'هذا الدرس ليس لصفك' }, 403);
+  const pl = JSON.parse(it.plan);
+  const ctx = ('العنوان: ' + it.title + '\nالمفاهيم:\n' + (pl.concepts || []).map(c => '- ' + c.term + ': ' + c.meaning).join('\n') + '\nالشرح:\n' + (pl.explanation || []).map((x, i) => (i + 1) + '. ' + x).join('\n') + '\nالملخص:\n' + (pl.summary || []).join('\n')).slice(0, 6000);
+  const hist = (Array.isArray(b.hist) ? b.hist : []).slice(-3).map(h => 'الطالب: ' + String((h && h.q) || '').slice(0, 300) + '\nالمساعد: ' + String((h && h.a) || '').slice(0, 500)).join('\n');
+  const prompt = 'أنت مساعد تعليمي لطلاب المدارس في ليبيا. أجب عن سؤال الطالب بالاعتماد على محتوى الدرس أدناه.\n' +
+    'الشروط:\n- أجب بلغة سؤال الطالب (عربي أو English).\n- المستوى مناسب للصف: ' + String(b.grade || '').slice(0, 40) + '. اجعل الإجابة من 2 إلى 5 جمل بسيطة وواضحة، ويمكنك إضافة مثال قصير.\n' +
+    '- إن لم يكن الجواب في الدرس فقل ذلك بوضوح، وأعطِ معلومة عامة قصيرة فقط إن كنت متأكدًا منها علميًا، ثم انصحه بسؤال معلمه. لا تخترع معلومات.\n' +
+    '- لا تحل الواجبات أو الامتحانات بدل الطالب؛ ساعده على الفهم بإرشاده خطوة بخطوة.\n- لا تستخدم أي رموز تنسيق (نجوم أو عناوين أو قوائم)، لأن الإجابة ستُقرأ بصوت عالٍ. اكتب جملًا عادية فقط.\n\n' +
+    'محتوى الدرس:\n' + ctx + '\n\n' + (hist ? 'المحادثة السابقة:\n' + hist + '\n\n' : '') + 'سؤال الطالب: ' + q;
+  const list = env.MODEL ? [env.MODEL, ...MODELS] : MODELS;
+  let text = '', err = '';
+  for (const m of list) {
+    try {
+      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + m + ':generateContent', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 500 } }),
+        signal: AbortSignal.timeout(30000)
+      });
+      const d = await r.json();
+      const t = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
+      if (r.ok && t) { text = t; break; }
+      err = d.error?.message || ('status ' + r.status);
+      if (!r.ok && ![429, 500, 502, 503, 504].includes(r.status)) break;
+    } catch (e) { err = String(e); }
+  }
+  text = text.replace(/[*_#`>]+/g, '').replace(/\n{2,}/g, '\n').trim();
+  if (!text) return J({ error: err || 'تعذّر الحصول على إجابة، حاول مرة أخرى' });
+  await env.LIMITS.put(kk, String(used + 1), { expirationTtl: 172800 });
+  return J({ a: text, left: lim - used - 1 });
+}
