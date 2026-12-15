@@ -30,8 +30,11 @@ jobs:
       - name: Create Android project
         run: npx cap add android
 
-      - name: Configure sherpa-onnx wake word engine
+      - name: Configure sherpa-onnx
         run: bash scripts/patch-android-wakeword.sh
+
+      - name: Prepare wake word assets
+        run: bash scripts/prepare-wakeword-assets.sh
 
       - name: Sync Capacitor
         run: npx cap sync android
