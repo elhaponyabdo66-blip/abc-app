@@ -1,47 +1,75 @@
-/* ---------- المساعد التعليمي (أسئلة وأجوبة من الدرس) + الصوت ---------- */
+
+/* ---------- المساعد التعليمي + الصوت + Hey ABC ---------- */
+
 const CAPP=()=>({...((window.Capacitor&&window.Capacitor.Plugins)||{}),...(window.ABCSpeechRecognition?{SpeechRecognition:window.ABCSpeechRecognition}:{})});
 const hasTTS=()=>!!(CAPP().TextToSpeech||window.speechSynthesis);
 const hasSTT=()=>!!(CAPP().SpeechRecognition||window.webkitSpeechRecognition||window.SpeechRecognition);
 const isAr=t=>/[\u0600-\u06FF]/.test(t);
+
 let TU=null;
 
 function say(text){
  if(!text)return;
+
  const lang=isAr(text)?'ar-SA':'en-US',P=CAPP();
+
  try{
   if(P.TextToSpeech){
    if(P.TextToSpeech.stop)P.TextToSpeech.stop();
-   P.TextToSpeech.speak({text,lang,rate:0.95,pitch:1,volume:1,category:'ambient'});
+
+   P.TextToSpeech.speak({
+    text,
+    lang,
+    rate:0.95,
+    pitch:1,
+    volume:1,
+    category:'ambient'
+   });
+
    return;
   }
+
   if(window.speechSynthesis){
    window.speechSynthesis.cancel();
+
    const u=new SpeechSynthesisUtterance(text);
    u.lang=lang;
    u.rate=0.95;
+
    window.speechSynthesis.speak(u);
    return;
   }
  }catch(e){}
+
  toast('القراءة الصوتية غير متاحة على هذا الجهاز');
 }
 
 function stopSay(){
  try{
   const P=CAPP();
-  if(P.TextToSpeech&&P.TextToSpeech.stop)P.TextToSpeech.stop();
-  if(window.speechSynthesis)window.speechSynthesis.cancel();
+
+  if(P.TextToSpeech&&P.TextToSpeech.stop)
+   P.TextToSpeech.stop();
+
+  if(window.speechSynthesis)
+   window.speechSynthesis.cancel();
+
  }catch(e){}
 }
 
 async function listen(lang){
  const P=CAPP();
+
  try{
   if(P.SpeechRecognition){
    const SR=P.SpeechRecognition;
    const perm=await SR.requestPermissions();
 
-   if(perm&&perm.speechRecognition&&perm.speechRecognition!=='granted'){
+   if(
+    perm&&
+    perm.speechRecognition&&
+    perm.speechRecognition!=='granted'
+   ){
     toast('اسمح للتطبيق باستخدام الميكروفون من إعدادات الهاتف');
     return '';
    }
@@ -62,14 +90,18 @@ async function listen(lang){
   if(W){
    return await new Promise(res=>{
     const r=new W();
+
     r.lang=lang;
     r.maxAlternatives=1;
+
     r.onresult=e=>res(e.results[0][0].transcript);
     r.onerror=()=>res('');
     r.onend=()=>res('');
+
     r.start();
    });
   }
+
  }catch(e){
   console.error('Speech recognition error:',e);
   toast('تعذّر تشغيل التعرف على الصوت');
@@ -81,6 +113,7 @@ async function listen(lang){
 }
 
 /* ---------- التوجيه ---------- */
+
 const _render4=render;
 
 render=function(){
@@ -93,19 +126,25 @@ render=function(){
 
  if(ME&&!ME.must_change&&V===''&&hasSTT()){
   const a=$('#app');
+
   if(a&&typeof a.innerHTML==='string'){
-   a.innerHTML+='<button class="btn b2" data-act="vcmd" style="margin-top:14px">🎤 أمر صوتي: قل ما تريد</button>';
+   if(!a.querySelector('[data-act="vcmd"]')){
+    a.innerHTML+='<button class="btn b2" data-act="vcmd" style="margin-top:14px">🎤 أمر صوتي: قل ما تريد</button>';
+   }
   }
  }
 };
 
 /* ---------- زر المساعد في المذكرة وقائمة الألعاب ---------- */
+
 const _vn=viewNote;
 
 viewNote=function(){
  _vn();
+
  if(ME.role==='student'){
   const a=$('#app');
+
   if(a&&typeof a.innerHTML==='string'){
    a.innerHTML=a.innerHTML.replace(
     '<button class="btn" data-act="gopen"',
@@ -119,8 +158,10 @@ const _vg=viewGm;
 
 viewGm=function(){
  _vg();
+
  if(ME.role==='student'){
   const a=$('#app');
+
   if(a&&typeof a.innerHTML==='string'){
    a.innerHTML=a.innerHTML.replace(
     '<button class="btn b2" data-act="nopen"',
@@ -131,6 +172,7 @@ viewGm=function(){
 };
 
 /* ---------- المساعد التعليمي ---------- */
+
 async function openTutor(id){
  const it=await loadItem(id);
  if(!it)return;
@@ -200,7 +242,7 @@ async function sendQ(q){
   return;
  }
 
- if(TU.busy)return;
+ if(!TU||TU.busy)return;
 
  TU.busy=true;
  viewTutor();
@@ -217,7 +259,9 @@ async function sendQ(q){
  if(!r||!r.ok){
   if(r){
    toast(r.d.error||'حدث خطأ');
-   if(typeof r.d.left==='number')TU.left=r.d.left;
+
+   if(typeof r.d.left==='number')
+    TU.left=r.d.left;
   }
 
   viewTutor();
@@ -230,7 +274,8 @@ async function sendQ(q){
 
  viewTutor();
 
- if(TU.auto&&hasTTS())say(r.d.a);
+ if(TU.auto&&hasTTS())
+  say(r.d.a);
 }
 
 async function micAsk(){
@@ -242,7 +287,8 @@ async function micAsk(){
  }
 }
 
-/* ---------- الأوامر الصوتية للتنقل ---------- */
+/* ---------- الأوامر الصوتية حسب صلاحية المستخدم ---------- */
+
 const VCMDS={
  student:[
   [/ألعاب|العاب|games?|play/i,'games'],
@@ -251,6 +297,7 @@ const VCMDS={
   [/تقدم|نقاط|progress|points/i,'me'],
   [/إعلان|اعلان|أخبار|اخبار|announce/i,'ann']
  ],
+
  teacher:[
   [/تحضير|دروس|درس|lesson/i,'lesson'],
   [/امتحان|exam/i,'exams'],
@@ -261,6 +308,7 @@ const VCMDS={
   [/مذكر|ملخص|منشور|library/i,'lib'],
   [/إعلان|اعلان|announce/i,'ann']
  ],
+
  admin:[
   [/حسابات|مستخدم|accounts|users/i,'users'],
   [/تقارير|تقرير|report/i,'rep'],
@@ -269,6 +317,7 @@ const VCMDS={
   [/إنذار|انذار|alert/i,'alerts'],
   [/إعلان|اعلان|announce/i,'ann']
  ],
+
  parent:[
   [/ابني|أبنائي|ابنائي|مستوى|حضور|kids|child/i,'kids'],
   [/إعلان|اعلان|announce/i,'ann']
@@ -300,18 +349,24 @@ async function voiceCmd(){
 }
 
 /* ---------- الأحداث ---------- */
+
 const ACT5={
  tutor:x=>openTutor(x.dataset.id),
+
  tback:()=>{
   stopSay();
   TU=null;
   V='notes';
   render();
  },
+
  tsend:()=>sendQ(),
  tq:x=>sendQ(x.dataset.q),
  tmic:micAsk,
- tsay:x=>say(TU.hist[+x.dataset.i].a),
+ tsay:x=>{
+  if(TU&&TU.hist[+x.dataset.i])
+   say(TU.hist[+x.dataset.i].a);
+ },
  tstop:stopSay,
  vcmd:voiceCmd
 };
@@ -328,6 +383,128 @@ document.addEventListener('click',e=>{
 });
 
 document.addEventListener('change',e=>{
- if(e.target.id==='tauto'&&TU)TU.auto=e.target.checked;
- if(e.target.id==='tlang'&&TU)TU.lang=e.target.value;
+ if(e.target.id==='tauto'&&TU)
+  TU.auto=e.target.checked;
+
+ if(e.target.id==='tlang'&&TU)
+  TU.lang=e.target.value;
 });
+
+/* ---------- Hey ABC: الاستماع لعبارة التنبيه ---------- */
+
+let heyABCStarted=false;
+let heyABCStarting=false;
+let heyABCCommandRunning=false;
+
+async function activateHeyABC(){
+ if(
+  heyABCStarted||
+  heyABCStarting||
+  !ME||
+  ME.must_change||
+  !window.startHeyABC
+ )return;
+
+ heyABCStarting=true;
+
+ try{
+  const result=await window.startHeyABC();
+  heyABCStarted=!!(result&&result.started);
+
+  if(heyABCStarted)
+   console.log('Hey ABC listening service started');
+
+ }catch(e){
+  console.error('Hey ABC activation error:',e);
+ }finally{
+  heyABCStarting=false;
+ }
+}
+
+async function deactivateHeyABC(){
+ if(!window.stopHeyABC)return;
+
+ try{
+  await window.stopHeyABC();
+ }catch(e){
+  console.error('Hey ABC stop error:',e);
+ }
+
+ heyABCStarted=false;
+}
+
+async function handleHeyABCWake(){
+ if(
+  !ME||
+  ME.must_change||
+  heyABCCommandRunning
+ )return;
+
+ heyABCCommandRunning=true;
+
+ // تحرير الميكروفون من خدمة الاستيقاظ قبل التعرف على الأمر.
+ await deactivateHeyABC();
+
+ try{
+  say('نعم، أنا أستمع. تفضل.');
+
+  const command=await listen('ar-SA');
+
+  if(command){
+   if(TU){
+    const field=$('#tqx');
+
+    if(field)
+     field.value=command;
+
+    await sendQ(command);
+
+   }else{
+    const hit=(VCMDS[ME.role]||[])
+     .find(c=>c[0].test(command));
+
+    if(/رجوع|الرئيسية|الرئيسيه|home|back/i.test(command)){
+     V='';
+     render();
+
+    }else if(hit){
+     V=hit[1];
+     render();
+     window.scrollTo(0,0);
+
+    }else{
+     say('لم أفهم الأمر. حاول مرة أخرى.');
+    }
+   }
+  }
+
+ }catch(e){
+  console.error('Hey ABC command error:',e);
+
+ }finally{
+  heyABCCommandRunning=false;
+
+  // إعادة تشغيل الاستماع بعد انتهاء الأمر.
+  if(ME&&!ME.must_change){
+   setTimeout(()=>{
+    activateHeyABC();
+   },1200);
+  }
+ }
+}
+
+window.addEventListener(
+ 'abc-hey-wake',
+ handleHeyABCWake
+);
+
+// تشغيل خدمة التنبيه بعد ظهور واجهة المستخدم وتسجيل الدخول.
+const previousHeyRender=render;
+
+render=function(){
+ previousHeyRender();
+
+ if(ME&&!ME.must_change){
+  activateHeyABC();
+ }
+};
