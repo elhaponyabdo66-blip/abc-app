@@ -36,6 +36,9 @@ jobs:
       - name: Prepare wake word assets
         run: bash scripts/prepare-wakeword-assets.sh
 
+      - name: Configure Hey ABC Android service
+        run: bash scripts/patch-android-wakeword-service.sh
+
       - name: Sync Capacitor
         run: npx cap sync android
 
