@@ -2,27 +2,61 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "Preparing Hey ABC Android foreground service..."
-
-MANIFEST="android/app/src/main/AndroidManifest.xml"
-JAVA_DIR="android/app/src/main/java/ly/abc/school"
-SERVICE="$JAVA_DIR/HeyAbcWakeWordService.kt"
-
-if [ ! -f "$MANIFEST" ]; then
-  echo "ERROR: AndroidManifest.xml not found."
-  exit 1
-fi
-
-mkdir -p "$JAVA_DIR"
+echo "Installing Hey ABC native wake-word service..."
 
 python3 <<'PY'
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 
-path = Path("android/app/src/main/AndroidManifest.xml")
-tree = ET.parse(path)
-root = tree.getroot()
+root = Path("android/app/src/main")
+manifest = root / "AndroidManifest.xml"
+java_root = root / "java"
 
+if not manifest.exists():
+    raise SystemExit("ERROR: AndroidManifest.xml not found.")
+
+main_files = list(java_root.rglob("MainActivity.kt"))
+if len(main_files) != 1:
+    raise SystemExit("ERROR: Expected exactly one MainActivity.kt.")
+
+main = main_files[0]
+main_text = main.read_text()
+
+match = re.search(r'^\s*package\s+([\w.]+)', main_text, re.M)
+if not match:
+    raise SystemExit("ERROR: Could not detect Android package.")
+
+package = match.group(1)
+java_dir = main.parent
+
+# Register the custom Capacitor plugin.
+if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
+    if re.search(r'override\s+fun\s+onCreate\s*\(', main_text):
+        if "super.onCreate(savedInstanceState)" not in main_text:
+            raise SystemExit("ERROR: Cannot safely patch existing onCreate.")
+        main_text = main_text.replace(
+            "super.onCreate(savedInstanceState)",
+            "registerPlugin(HeyAbcPlugin::class.java)\n        super.onCreate(savedInstanceState)",
+            1
+        )
+    else:
+        body = """class MainActivity : BridgeActivity() {
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        registerPlugin(HeyAbcPlugin::class.java)
+        super.onCreate(savedInstanceState)
+    }
+}"""
+        pattern = r'class\s+MainActivity\s*:\s*BridgeActivity\s*\(\s*\)\s*(?:\{\s*\})?'
+        if not re.search(pattern, main_text):
+            raise SystemExit("ERROR: Unexpected MainActivity structure.")
+        main_text = re.sub(pattern, body, main_text, count=1)
+
+    main.write_text(main_text)
+
+# Add permissions and foreground service declaration.
+tree = ET.parse(manifest)
+xml_root = tree.getroot()
 android = "{http://schemas.android.com/apk/res/android}"
 
 permissions = [
@@ -30,54 +64,48 @@ permissions = [
     "android.permission.FOREGROUND_SERVICE",
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.POST_NOTIFICATIONS",
+    "android.permission.WAKE_LOCK",
 ]
 
 existing = {
     item.get(android + "name")
-    for item in root.findall("uses-permission")
+    for item in xml_root.findall("uses-permission")
 }
 
 for permission in permissions:
     if permission not in existing:
         ET.SubElement(
-            root,
+            xml_root,
             "uses-permission",
             {android + "name": permission}
         )
 
-application = root.find("application")
+application = xml_root.find("application")
 if application is None:
     raise SystemExit("ERROR: application element not found.")
 
-service_name = ".HeyAbcWakeWordService"
+service_name = package + ".HeyAbcWakeWordService"
+service = None
 
-found = False
 for item in application.findall("service"):
     if item.get(android + "name") == service_name:
-        found = True
-        item.set(android + "exported", "false")
-        item.set(android + "foregroundServiceType", "microphone")
+        service = item
+        break
 
-if not found:
-    ET.SubElement(
-        application,
-        "service",
-        {
-            android + "name": service_name,
-            android + "enabled": "true",
-            android + "exported": "false",
-            android + "foregroundServiceType": "microphone",
-        }
-    )
+if service is None:
+    service = ET.SubElement(application, "service")
+
+service.set(android + "name", service_name)
+service.set(android + "enabled", "true")
+service.set(android + "exported", "false")
+service.set(android + "stopWithTask", "false")
+service.set(android + "foregroundServiceType", "microphone")
 
 ET.indent(tree, space="    ")
-tree.write(path, encoding="utf-8", xml_declaration=True)
+tree.write(manifest, encoding="utf-8", xml_declaration=True)
 
-print("SUCCESS: Android microphone permissions and service registered.")
-PY
-
-cat > "$SERVICE" <<'KOTLIN'
-package ly.abc.school
+# Create the native Kotlin files.
+service_code = r'''package __PACKAGE__
 
 import android.Manifest
 import android.app.Notification
@@ -86,11 +114,13 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -109,14 +139,18 @@ class HeyAbcWakeWordService : Service() {
         private const val CHANNEL_ID = "abc_wake_word"
         private const val NOTIFICATION_ID = 7301
         private const val SAMPLE_RATE = 16000
+
+        private const val MODEL_DIR =
+            "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
     }
 
     @Volatile
     private var running = false
 
-    private var audioRecord: AudioRecord? = null
+    private var recorder: AudioRecord? = null
     private var spotter: KeywordSpotter? = null
     private var audioThread: Thread? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -130,7 +164,6 @@ class HeyAbcWakeWordService : Service() {
         flags: Int,
         startId: Int
     ): Int {
-
         if (running) return START_STICKY
 
         if (ContextCompat.checkSelfPermission(
@@ -138,20 +171,36 @@ class HeyAbcWakeWordService : Service() {
                 Manifest.permission.RECORD_AUDIO
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            Log.e(TAG, "Microphone permission not granted.")
+            Log.e(TAG, "Microphone permission not granted")
             stopSelf()
             return START_NOT_STICKY
         }
 
-        startForeground(
-            NOTIFICATION_ID,
-            createNotification()
-        )
-
         try {
-            startWakeWordDetection()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    createNotification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(
+                    NOTIFICATION_ID,
+                    createNotification()
+                )
+            }
+
+            val power = getSystemService(POWER_SERVICE) as PowerManager
+            wakeLock = power.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "ABCSchool:HeyABC"
+            ).apply {
+                acquire()
+            }
+
+            startDetection()
         } catch (e: Exception) {
-            Log.e(TAG, "Could not start wake word detection", e)
+            Log.e(TAG, "Unable to start Hey ABC", e)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -184,15 +233,13 @@ class HeyAbcWakeWordService : Service() {
 
         return builder
             .setContentTitle("ABC School")
-            .setContentText("خدمة الاستماع لعبارة Hey ABC تعمل")
+            .setContentText("الاستماع لعبارة Hey ABC مفعّل")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
     }
 
-    private fun startWakeWordDetection() {
-        val model = "wakeword"
-
+    private fun startDetection() {
         val config = KeywordSpotterConfig(
             featConfig = FeatureConfig(
                 sampleRate = SAMPLE_RATE,
@@ -200,26 +247,25 @@ class HeyAbcWakeWordService : Service() {
             ),
             modelConfig = OnlineModelConfig(
                 transducer = OnlineTransducerModelConfig(
-                    encoder = "$model/encoder.onnx",
-                    decoder = "$model/decoder.onnx",
-                    joiner = "$model/joiner.onnx"
+                    encoder = "$MODEL_DIR/encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+                    decoder = "$MODEL_DIR/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+                    joiner = "$MODEL_DIR/joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
                 ),
-                tokens = "$model/tokens.txt",
+                tokens = "$MODEL_DIR/tokens.txt",
                 numThreads = 2,
                 provider = "cpu",
-                modelType = "zipformer2",
-                modelingUnit = "bpe",
-                bpeVocab = "$model/bpe.model"
+                modelType = "zipformer2"
             ),
-            keywordsFile = "$model/keywords.txt",
+            keywordsFile = "$MODEL_DIR/keywords.txt",
             keywordsScore = 2.0f,
             keywordsThreshold = 0.25f
         )
 
-        spotter = KeywordSpotter(
+        val kws = KeywordSpotter(
             assetManager = assets,
             config = config
         )
+        spotter = kws
 
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -228,10 +274,10 @@ class HeyAbcWakeWordService : Service() {
         )
 
         if (minBuffer <= 0) {
-            throw IllegalStateException("Invalid microphone buffer size")
+            throw IllegalStateException("Invalid audio buffer size")
         }
 
-        val recorder = AudioRecord(
+        val audio = AudioRecord(
             MediaRecorder.AudioSource.MIC,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -239,23 +285,23 @@ class HeyAbcWakeWordService : Service() {
             minBuffer * 2
         )
 
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+        if (audio.state != AudioRecord.STATE_INITIALIZED) {
+            audio.release()
             throw IllegalStateException("Microphone initialization failed")
         }
 
-        audioRecord = recorder
-        val stream = spotter!!.createStream()
+        recorder = audio
+        val stream = kws.createStream()
 
         running = true
-        recorder.startRecording()
+        audio.startRecording()
 
         audioThread = Thread {
             val buffer = ShortArray(1600)
 
             try {
                 while (running) {
-                    val count = recorder.read(
+                    val count = audio.read(
                         buffer,
                         0,
                         buffer.size
@@ -271,16 +317,14 @@ class HeyAbcWakeWordService : Service() {
                             sampleRate = SAMPLE_RATE
                         )
 
-                        while (running && spotter!!.isReady(stream)) {
-                            spotter!!.decode(stream)
+                        while (running && kws.isReady(stream)) {
+                            kws.decode(stream)
 
-                            val result =
-                                spotter!!.getResult(stream).keyword
+                            val keyword = kws.getResult(stream).keyword
 
-                            if (result.isNotBlank()) {
-                                Log.i(TAG, "Wake word detected")
-
-                                spotter!!.reset(stream)
+                            if (keyword.isNotBlank()) {
+                                Log.i(TAG, "Hey ABC detected")
+                                kws.reset(stream)
 
                                 sendBroadcast(
                                     Intent(ACTION_WAKE_WORD)
@@ -292,7 +336,7 @@ class HeyAbcWakeWordService : Service() {
                 }
             } catch (e: Exception) {
                 if (running) {
-                    Log.e(TAG, "Audio processing failed", e)
+                    Log.e(TAG, "Audio processing error", e)
                 }
             } finally {
                 try {
@@ -310,22 +354,22 @@ class HeyAbcWakeWordService : Service() {
         running = false
 
         try {
-            audioRecord?.stop()
+            recorder?.stop()
         } catch (_: Exception) {
         }
 
         try {
-            audioThread?.join(1000)
+            audioThread?.join(1500)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
 
         try {
-            audioRecord?.release()
+            recorder?.release()
         } catch (_: Exception) {
         }
 
-        audioRecord = null
+        recorder = null
 
         try {
             spotter?.release()
@@ -334,10 +378,127 @@ class HeyAbcWakeWordService : Service() {
 
         spotter = null
 
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
+
+        wakeLock = null
+
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 }
-KOTLIN
+'''
 
-echo "SUCCESS: Hey ABC foreground service files created."
+plugin_code = r'''package __PACKAGE__
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
+import com.getcapacitor.JSObject
+import com.getcapacitor.PermissionState
+import com.getcapacitor.Plugin
+import com.getcapacitor.PluginCall
+import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.CapacitorPlugin
+import com.getcapacitor.annotation.Permission
+
+@CapacitorPlugin(
+    name = "HeyAbc",
+    permissions = [
+        Permission(
+            alias = "microphone",
+            strings = [android.Manifest.permission.RECORD_AUDIO]
+        )
+    ]
+)
+class HeyAbcPlugin : Plugin() {
+
+    private val wakeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val data = JSObject()
+            data.put("keyword", "HEY ABC")
+            notifyListeners("wakeWordDetected", data, true)
+        }
+    }
+
+    override fun load() {
+        ContextCompat.registerReceiver(
+            context,
+            wakeReceiver,
+            IntentFilter(HeyAbcWakeWordService.ACTION_WAKE_WORD),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    @PluginMethod
+    fun start(call: PluginCall) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            requestPermissionForAlias(
+                "microphone",
+                call,
+                "microphonePermissionCallback"
+            )
+            return
+        }
+
+        startService(call)
+    }
+
+    @PermissionCallback
+    private fun microphonePermissionCallback(call: PluginCall) {
+        if (getPermissionState("microphone") == PermissionState.GRANTED) {
+            startService(call)
+        } else {
+            call.reject("يجب السماح باستخدام الميكروفون.")
+        }
+    }
+
+    private fun startService(call: PluginCall) {
+        try {
+            val intent = Intent(
+                context,
+                HeyAbcWakeWordService::class.java
+            )
+            ContextCompat.startForegroundService(context, intent)
+
+            val result = JSObject()
+            result.put("started", true)
+            call.resolve(result)
+        } catch (e: Exception) {
+            call.reject("تعذر تشغيل خدمة Hey ABC: " + e.message)
+        }
+    }
+
+    @PluginMethod
+    fun stop(call: PluginCall) {
+        val intent = Intent(
+            context,
+            HeyAbcWakeWordService::class.java
+        )
+        context.stopService(intent)
+
+        val result = JSObject()
+        result.put("stopped", true)
+        call.resolve(result)
+    }
+}
+'''
+
+(java_dir / "HeyAbcWakeWordService.kt").write_text(
+    service_code.replace("__PACKAGE__", package)
+)
+(java_dir / "HeyAbcPlugin.kt").write_text(
+    plugin_code.replace("__PACKAGE__", package)
+)
+
+print("SUCCESS: Hey ABC service and Capacitor plugin created.")
+print("Android package:", package)
+PY
+
+echo "Hey ABC native setup completed."
