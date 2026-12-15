@@ -8,6 +8,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
 
@@ -20,17 +21,29 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - run: npm install
+      - name: Install dependencies
+        run: npm install
 
       - name: Build speech bridge
         run: npm run build:speech
 
-      - run: npx cap add android
-      - run: npx cap sync android
+      - name: Create Android project
+        run: npx cap add android
 
-      - run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Configure sherpa-onnx wake word engine
+        run: bash scripts/patch-android-wakeword.sh
 
-      - uses: actions/upload-artifact@v4
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
         with:
           name: abc-school-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
