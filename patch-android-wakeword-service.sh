@@ -35,6 +35,7 @@ if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
     if re.search(r'override\s+fun\s+onCreate\s*\(', main_text):
         if "super.onCreate(savedInstanceState)" not in main_text:
             raise SystemExit("ERROR: Cannot safely patch existing onCreate.")
+
         main_text = main_text.replace(
             "super.onCreate(savedInstanceState)",
             "registerPlugin(HeyAbcPlugin::class.java)\n        super.onCreate(savedInstanceState)",
@@ -50,11 +51,17 @@ if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
         pattern = r'class\s+MainActivity\s*:\s*BridgeActivity\s*\(\s*\)\s*(?:\{\s*\})?'
         if not re.search(pattern, main_text):
             raise SystemExit("ERROR: Unexpected MainActivity structure.")
+
         main_text = re.sub(pattern, body, main_text, count=1)
 
     main.write_text(main_text)
 
-# Add permissions and foreground service declaration.
+# Add Android permissions and service declaration.
+ET.register_namespace(
+    "android",
+    "http://schemas.android.com/apk/res/android"
+)
+
 tree = ET.parse(manifest)
 xml_root = tree.getroot()
 android = "{http://schemas.android.com/apk/res/android}"
@@ -104,7 +111,7 @@ service.set(android + "foregroundServiceType", "microphone")
 ET.indent(tree, space="    ")
 tree.write(manifest, encoding="utf-8", xml_declaration=True)
 
-# Create the native Kotlin files.
+# Native wake-word service.
 service_code = r'''package __PACKAGE__
 
 import android.Manifest
@@ -133,7 +140,7 @@ class HeyAbcWakeWordService : Service() {
 
     companion object {
         const val ACTION_WAKE_WORD =
-            "ly.abc.school.ACTION_HEY_ABC_DETECTED"
+            "__PACKAGE__.ACTION_HEY_ABC_DETECTED"
 
         private const val TAG = "HeyABC"
         private const val CHANNEL_ID = "abc_wake_word"
@@ -166,7 +173,8 @@ class HeyAbcWakeWordService : Service() {
     ): Int {
         if (running) return START_STICKY
 
-        if (ContextCompat.checkSelfPermission(
+        if (
+            ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
             ) != PackageManager.PERMISSION_GRANTED
@@ -191,6 +199,7 @@ class HeyAbcWakeWordService : Service() {
             }
 
             val power = getSystemService(POWER_SERVICE) as PowerManager
+
             wakeLock = power.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
                 "ABCSchool:HeyABC"
@@ -199,6 +208,7 @@ class HeyAbcWakeWordService : Service() {
             }
 
             startDetection()
+
         } catch (e: Exception) {
             Log.e(TAG, "Unable to start Hey ABC", e)
             stopSelf()
@@ -215,6 +225,7 @@ class HeyAbcWakeWordService : Service() {
                 "ABC voice assistant",
                 NotificationManager.IMPORTANCE_LOW
             )
+
             channel.description = "Hey ABC listening service"
 
             getSystemService(NotificationManager::class.java)
@@ -265,6 +276,7 @@ class HeyAbcWakeWordService : Service() {
             assetManager = assets,
             config = config
         )
+
         spotter = kws
 
         val minBuffer = AudioRecord.getMinBufferSize(
@@ -324,6 +336,7 @@ class HeyAbcWakeWordService : Service() {
 
                             if (keyword.isNotBlank()) {
                                 Log.i(TAG, "Hey ABC detected")
+
                                 kws.reset(stream)
 
                                 sendBroadcast(
@@ -393,12 +406,14 @@ class HeyAbcWakeWordService : Service() {
 }
 '''
 
+# Capacitor plugin connecting Android service to JavaScript.
 plugin_code = r'''package __PACKAGE__
 
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import androidx.core.content.ContextCompat
 import com.getcapacitor.JSObject
 import com.getcapacitor.PermissionState
@@ -407,6 +422,7 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.CapacitorPlugin
 import com.getcapacitor.annotation.Permission
+import com.getcapacitor.annotation.PermissionCallback
 
 @CapacitorPlugin(
     name = "HeyAbc",
@@ -419,6 +435,8 @@ import com.getcapacitor.annotation.Permission
 )
 class HeyAbcPlugin : Plugin() {
 
+    private var receiverRegistered = false
+
     private val wakeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val data = JSObject()
@@ -428,17 +446,36 @@ class HeyAbcPlugin : Plugin() {
     }
 
     override fun load() {
-        ContextCompat.registerReceiver(
-            context,
-            wakeReceiver,
-            IntentFilter(HeyAbcWakeWordService.ACTION_WAKE_WORD),
-            ContextCompat.RECEIVER_NOT_EXPORTED
+        super.load()
+
+        if (receiverRegistered) return
+
+        val filter = IntentFilter(
+            HeyAbcWakeWordService.ACTION_WAKE_WORD
         )
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            getContext().registerReceiver(
+                wakeReceiver,
+                filter,
+                Context.RECEIVER_NOT_EXPORTED
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            getContext().registerReceiver(
+                wakeReceiver,
+                filter
+            )
+        }
+
+        receiverRegistered = true
     }
 
     @PluginMethod
     fun start(call: PluginCall) {
-        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+        if (
+            getPermissionState("microphone") != PermissionState.GRANTED
+        ) {
             requestPermissionForAlias(
                 "microphone",
                 call,
@@ -452,7 +489,9 @@ class HeyAbcPlugin : Plugin() {
 
     @PermissionCallback
     private fun microphonePermissionCallback(call: PluginCall) {
-        if (getPermissionState("microphone") == PermissionState.GRANTED) {
+        if (
+            getPermissionState("microphone") == PermissionState.GRANTED
+        ) {
             startService(call)
         } else {
             call.reject("يجب السماح باستخدام الميكروفون.")
@@ -462,30 +501,51 @@ class HeyAbcPlugin : Plugin() {
     private fun startService(call: PluginCall) {
         try {
             val intent = Intent(
-                context,
+                getContext(),
                 HeyAbcWakeWordService::class.java
             )
-            ContextCompat.startForegroundService(context, intent)
+
+            ContextCompat.startForegroundService(
+                getContext(),
+                intent
+            )
 
             val result = JSObject()
             result.put("started", true)
             call.resolve(result)
+
         } catch (e: Exception) {
-            call.reject("تعذر تشغيل خدمة Hey ABC: " + e.message)
+            call.reject(
+                "تعذر تشغيل خدمة Hey ABC: " + e.message
+            )
         }
     }
 
     @PluginMethod
     fun stop(call: PluginCall) {
         val intent = Intent(
-            context,
+            getContext(),
             HeyAbcWakeWordService::class.java
         )
-        context.stopService(intent)
+
+        getContext().stopService(intent)
 
         val result = JSObject()
         result.put("stopped", true)
         call.resolve(result)
+    }
+
+    override fun handleOnDestroy() {
+        if (receiverRegistered) {
+            try {
+                getContext().unregisterReceiver(wakeReceiver)
+            } catch (_: Exception) {
+            }
+
+            receiverRegistered = false
+        }
+
+        super.handleOnDestroy()
     }
 }
 '''
@@ -493,6 +553,7 @@ class HeyAbcPlugin : Plugin() {
 (java_dir / "HeyAbcWakeWordService.kt").write_text(
     service_code.replace("__PACKAGE__", package)
 )
+
 (java_dir / "HeyAbcPlugin.kt").write_text(
     plugin_code.replace("__PACKAGE__", package)
 )
