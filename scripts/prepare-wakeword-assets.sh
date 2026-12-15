@@ -25,10 +25,11 @@ do
   fi
 done
 
-echo "Installing sherpa-onnx tools..."
-python3 -m pip install sherpa-onnx
+echo "Installing sherpa-onnx and sentencepiece..."
 
-printf 'HEY ABC\n' > keywords_raw.txt
+python3 -m pip install --user sherpa-onnx sentencepiece
+
+printf 'HEY ABC :2.0 #0.25 @HEY_ABC\n' > keywords_raw.txt
 
 echo "Converting wake word to BPE tokens..."
 
@@ -46,5 +47,6 @@ cp "$SOURCE/decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$DEST/decoder.on
 cp "$SOURCE/joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "$DEST/joiner.onnx"
 cp "$SOURCE/tokens.txt" "$DEST/tokens.txt"
 cp keywords.txt "$DEST/keywords.txt"
+cp "$SOURCE/bpe.model" "$DEST/bpe.model"
 
 echo "SUCCESS: Hey ABC model assets prepared."
