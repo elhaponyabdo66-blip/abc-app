@@ -25,9 +25,9 @@ do
   fi
 done
 
-echo "Installing sherpa-onnx and sentencepiece..."
+echo "Installing sherpa-onnx and required libraries..."
 
-python3 -m pip install --user sherpa-onnx sentencepiece
+python3 -m pip install --user sherpa-onnx sentencepiece pypinyin
 
 printf 'HEY ABC :2.0 #0.25 @HEY_ABC\n' > keywords_raw.txt
 
