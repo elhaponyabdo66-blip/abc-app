@@ -16,9 +16,17 @@ java_root = root / "java"
 if not manifest.exists():
     raise SystemExit("ERROR: AndroidManifest.xml not found.")
 
-main_files = list(java_root.rglob("MainActivity.kt"))
+# Find Kotlin or Java MainActivity.
+main_files = (
+    list(java_root.rglob("MainActivity.kt")) +
+    list(java_root.rglob("MainActivity.java"))
+)
+
 if len(main_files) != 1:
-    raise SystemExit("ERROR: Expected exactly one MainActivity.kt.")
+    raise SystemExit(
+        "ERROR: Expected exactly one MainActivity.kt or MainActivity.java. "
+        f"Found: {len(main_files)}"
+    )
 
 main = main_files[0]
 main_text = main.read_text()
@@ -30,33 +38,94 @@ if not match:
 package = match.group(1)
 java_dir = main.parent
 
-# Register the custom Capacitor plugin.
-if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
-    if re.search(r'override\s+fun\s+onCreate\s*\(', main_text):
-        if "super.onCreate(savedInstanceState)" not in main_text:
-            raise SystemExit("ERROR: Cannot safely patch existing onCreate.")
+# Register Capacitor plugin in MainActivity.
+if main.suffix == ".kt":
 
-        main_text = main_text.replace(
-            "super.onCreate(savedInstanceState)",
-            "registerPlugin(HeyAbcPlugin::class.java)\n        super.onCreate(savedInstanceState)",
-            1
-        )
-    else:
-        body = """class MainActivity : BridgeActivity() {
+    if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
+
+        if re.search(r'override\s+fun\s+onCreate\s*\(', main_text):
+
+            if "super.onCreate(savedInstanceState)" not in main_text:
+                raise SystemExit("ERROR: Cannot safely patch Kotlin onCreate.")
+
+            main_text = main_text.replace(
+                "super.onCreate(savedInstanceState)",
+                "registerPlugin(HeyAbcPlugin::class.java)\n        super.onCreate(savedInstanceState)",
+                1
+            )
+
+        else:
+            pattern = r'class\s+MainActivity\s*:\s*BridgeActivity\s*\(\s*\)\s*(?:\{\s*\})?'
+
+            body = """class MainActivity : BridgeActivity() {
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         registerPlugin(HeyAbcPlugin::class.java)
         super.onCreate(savedInstanceState)
     }
 }"""
-        pattern = r'class\s+MainActivity\s*:\s*BridgeActivity\s*\(\s*\)\s*(?:\{\s*\})?'
-        if not re.search(pattern, main_text):
-            raise SystemExit("ERROR: Unexpected MainActivity structure.")
 
-        main_text = re.sub(pattern, body, main_text, count=1)
+            if not re.search(pattern, main_text):
+                raise SystemExit("ERROR: Unexpected Kotlin MainActivity structure.")
 
-    main.write_text(main_text)
+            main_text = re.sub(
+                pattern,
+                body,
+                main_text,
+                count=1
+            )
 
-# Add Android permissions and service declaration.
+else:
+
+    if "registerPlugin(HeyAbcPlugin.class)" not in main_text:
+
+        if "import com.getcapacitor.BridgeActivity;" not in main_text:
+            main_text = main_text.replace(
+                match.group(0),
+                match.group(0) + "\n\nimport com.getcapacitor.BridgeActivity;",
+                1
+            )
+
+        if re.search(r'void\s+onCreate\s*\(', main_text):
+
+            if "super.onCreate(savedInstanceState);" not in main_text:
+                raise SystemExit("ERROR: Cannot safely patch Java onCreate.")
+
+            main_text = main_text.replace(
+                "super.onCreate(savedInstanceState);",
+                "registerPlugin(HeyAbcPlugin.class);\n        super.onCreate(savedInstanceState);",
+                1
+            )
+
+        else:
+            pattern = r'class\s+MainActivity\s+extends\s+BridgeActivity\s*\{'
+
+            if not re.search(pattern, main_text):
+                raise SystemExit("ERROR: Unexpected Java MainActivity structure.")
+
+            main_text = re.sub(
+                pattern,
+                """class MainActivity extends BridgeActivity {
+    @Override
+    protected void onCreate(android.os.Bundle savedInstanceState) {
+        registerPlugin(HeyAbcPlugin.class);
+        super.onCreate(savedInstanceState);
+    }
+""",
+                main_text,
+                count=1
+            )
+
+    # Ensure Java source has required BridgeActivity import.
+    if "import com.getcapacitor.BridgeActivity;" not in main_text:
+        main_text = main_text.replace(
+            match.group(0),
+            match.group(0) + "\n\nimport com.getcapacitor.BridgeActivity;",
+            1
+        )
+
+main.write_text(main_text)
+
+# Android permissions and service declaration.
 ET.register_namespace(
     "android",
     "http://schemas.android.com/apk/res/android"
@@ -88,6 +157,7 @@ for permission in permissions:
         )
 
 application = xml_root.find("application")
+
 if application is None:
     raise SystemExit("ERROR: application element not found.")
 
@@ -414,7 +484,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
-import androidx.core.content.ContextCompat
 import com.getcapacitor.JSObject
 import com.getcapacitor.PermissionState
 import com.getcapacitor.Plugin
@@ -505,7 +574,7 @@ class HeyAbcPlugin : Plugin() {
                 HeyAbcWakeWordService::class.java
             )
 
-            ContextCompat.startForegroundService(
+            androidx.core.content.ContextCompat.startForegroundService(
                 getContext(),
                 intent
             )
