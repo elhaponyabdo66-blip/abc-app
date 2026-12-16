@@ -641,7 +641,9 @@ async function assistantCommand(req, env, me) {
   }
 
   const b = await req.json();
-  const command = String(b.command || '').trim().slice(0, 1000);
+
+  // التطبيق الحالي قد يرسل q أو command؛ نقبل الاسمين.
+  const command = String(b.command || b.q || '').trim().slice(0, 1000);
 
   if (command.length < 2) {
     return J({ error: 'لم يصلني أمر واضح. حاول مرة أخرى.' }, 400);
@@ -649,35 +651,20 @@ async function assistantCommand(req, env, me) {
 
   const permissions = {
     admin: [
-      'navigation',
-      'attendance',
-      'publish_announcement',
-      'student_lookup',
-      'reports',
-      'lesson_management',
-      'exam_management',
-      'user_management'
+      'navigation', 'attendance', 'publish_announcement',
+      'student_lookup', 'reports', 'lesson_management',
+      'exam_management', 'user_management'
     ],
     teacher: [
-      'navigation',
-      'attendance',
-      'publish_announcement',
-      'student_lookup',
-      'lesson_management',
-      'exam_management'
+      'navigation', 'attendance', 'publish_announcement',
+      'student_lookup', 'lesson_management', 'exam_management'
     ],
     student: [
-      'navigation',
-      'student_progress',
-      'lesson_questions',
-      'games',
-      'notes',
-      'exams'
+      'navigation', 'student_progress', 'lesson_questions',
+      'games', 'notes', 'exams'
     ],
     parent: [
-      'navigation',
-      'children_progress',
-      'announcements'
+      'navigation', 'children_progress', 'announcements'
     ]
   };
 
@@ -690,6 +677,7 @@ async function assistantCommand(req, env, me) {
     'user_management'
   ];
 
+  // مفاتيح الصفحات مطابقة لمفاتيح AI_VIEWS في التطبيق.
   const prompt = `
 أنت مساعد صوتي ذكي داخل تطبيق ABC School.
 
@@ -703,21 +691,39 @@ ${allowed.join(', ')}
 الأمر الذي قاله المستخدم:
 ${command}
 
-افهم العربية الفصحى واللهجات العربية المختلفة، حتى لو كان الأمر عاميًا أو غير مرتب.
+افهم العربية الفصحى واللهجات العربية المختلفة.
 
-أعد نتيجة JSON فقط دون Markdown، بهذا الشكل:
+أعد JSON فقط دون Markdown:
 {
   "reply": "رد عربي مختصر وواضح",
   "action": "اسم الإجراء",
-  "target": "الصف أو اسم الصفحة أو الهدف إن وجد"
+  "target": "مفتاح الصفحة"
 }
+
+عند طلب فتح صفحة، استخدم action = "navigation" واختر target من هذه المفاتيح فقط:
+home, lib, games, exam, lessons, att, grd, track, alerts, ann, users, report, kids
+
+دليل الصفحات:
+home = الرئيسية
+lib = المكتبة
+games = الألعاب
+exam = الامتحانات
+lessons = الدروس
+att = سجل الحضور والغياب
+grd = الدرجات
+track = متابعة الطلاب
+alerts = التنبيهات
+ann = الإعلانات
+users = إدارة المستخدمين
+report = التقارير
+kids = الأبناء
 
 القواعد:
 1. اختر action واحدًا فقط من قائمة الأوامر المسموحة.
-2. إذا لم يكن الأمر واضحًا، استخدم action = "none".
-3. لا تخترع أسماء طلاب أو درجات أو بيانات.
-4. لا تدّع أنك نفذت إجراءً.
-5. لا تنفذ أي عملية بنفسك.
+2. إذا كان المطلوب فتح صفحة، استخدم navigation ومفتاح الصفحة المناسب أعلاه.
+3. إذا لم يكن الأمر واضحًا، استخدم action = none.
+4. لا تخترع أسماء طلاب أو درجات أو بيانات.
+5. لا تدّع أنك نفذت إجراءً.
 6. لا تسمح للمستخدم بتجاوز صلاحيات دوره.
 7. إذا طلب المستخدم حذفًا أو نشرًا أو تعديلًا، حدد الإجراء فقط ولا تنفذه.
 8. اجعل الرد باللغة العربية.
@@ -796,28 +802,79 @@ ${command}
       'none'
     ];
 
-    let action = String(result.action || 'none');
-    if (!actions.includes(action) || !allowed.includes(action)) {
-      action = 'none';
+    let intent = String(result.action || 'none');
+    if (!actions.includes(intent) || !allowed.includes(intent)) {
+      intent = 'none';
     }
 
-    const needsConfirmation = sensitive.includes(action);
+    const needsConfirmation = sensitive.includes(intent);
+
+    // توحيد أسماء الصفحات قبل إرسالها للتطبيق.
+    const targets = {
+      home: 'home',
+      الرئيسية: 'home',
+      lib: 'lib',
+      المكتبة: 'lib',
+      games: 'games',
+      الألعاب: 'games',
+      الالعاب: 'games',
+      exam: 'exam',
+      الامتحانات: 'exam',
+      lessons: 'lessons',
+      الدروس: 'lessons',
+      att: 'att',
+      الحضور: 'att',
+      الغياب: 'att',
+      'الحضور والغياب': 'att',
+      grd: 'grd',
+      الدرجات: 'grd',
+      track: 'track',
+      المتابعة: 'track',
+      'متابعة الطلاب': 'track',
+      alerts: 'alerts',
+      التنبيهات: 'alerts',
+      ann: 'ann',
+      الإعلانات: 'ann',
+      الاعلانات: 'ann',
+      users: 'users',
+      المستخدمين: 'users',
+      'إدارة المستخدمين': 'users',
+      report: 'report',
+      التقارير: 'report',
+      kids: 'kids',
+      الأبناء: 'kids',
+      الابناء: 'kids'
+    };
+
+    const rawTarget = String(result.target || '').trim();
+    const target = targets[rawTarget] || (
+      Object.prototype.hasOwnProperty.call(targets, rawTarget.toLowerCase())
+        ? targets[rawTarget.toLowerCase()]
+        : ''
+    );
 
     let reply = String(result.reply || 'كيف يمكنني مساعدتك؟')
       .replace(/[*_#`<>]/g, '')
       .slice(0, 500);
 
-    if (action === 'none') {
+    if (intent === 'none') {
       reply = 'لم أفهم المطلوب بدقة. وضّح لي الأمر من فضلك.';
+    } else if (intent === 'navigation' && !target) {
+      intent = 'none';
+      reply = 'عرفت أنك تريد فتح صفحة، لكن لم أحدد الصفحة المطلوبة. اذكر اسمها من فضلك.';
     } else if (needsConfirmation) {
       reply += ' لن أنفذ هذا الإجراء قبل عرض التفاصيل والحصول على تأكيدك.';
     }
+
+    // الواجهة تنتظر navigate لفتح الصفحة وanswer لبقية الردود.
+    const action = intent === 'navigation' ? 'navigate' : 'answer';
 
     return J({
       ok: true,
       reply,
       action,
-      target: String(result.target || '').slice(0, 150),
+      intent,
+      target,
       requiresConfirmation: needsConfirmation,
       executed: false
     });
