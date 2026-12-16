@@ -165,7 +165,7 @@ viewGm=function(){
   if(a&&typeof a.innerHTML==='string'){
    a.innerHTML=a.innerHTML.replace(
     '<button class="btn b2" data-act="nopen"',
-    '<button class="btn b2" data-act="tutor" data-id="'+esc(G.it.id)+'">💬 اسأل المساعد عن الدرس</button><button class="btn b2" data-act="nopen"'
+    '<button class="btn" data-act="tutor" data-id="'+esc(G.it.id)+'">💬 اسأل المساعد عن الدرس</button><button class="btn b2" data-act="nopen"'
    );
   }
  }
@@ -287,7 +287,7 @@ async function micAsk(){
  }
 }
 
-/* ---------- الأوامر الصوتية حسب صلاحية المستخدم ---------- */
+/* ---------- الأوامر الصوتية المحلية الاحتياطية ---------- */
 
 const VCMDS={
  student:[
@@ -324,28 +324,141 @@ const VCMDS={
  ]
 };
 
+/* ---------- ربط الأوامر الصوتية بالذكاء الاصطناعي ---------- */
+
+/*
+  هذه الخريطة تربط أسماء الصفحات التي يرجعها الخادم
+  بأسماء الصفحات المستخدمة داخل التطبيق.
+*/
+
+const AI_VIEWS={
+ home:'',
+ lib:'lib',
+ games:'games',
+ exam:'exams',
+ lessons:'lesson',
+ att:'att',
+ grd:'grd',
+ track:'track',
+ alerts:'alerts',
+ ann:'ann',
+ users:'users',
+ report:'rep',
+ kids:'kids'
+};
+
+function localVoiceCommand(command){
+ if(!ME)return false;
+
+ if(/رجوع|الرئيسية|الرئيسيه|home|back/i.test(command)){
+  V='';
+  render();
+  window.scrollTo(0,0);
+  return true;
+ }
+
+ const hit=(VCMDS[ME.role]||[])
+  .find(c=>c[0].test(command));
+
+ if(!hit)return false;
+
+ V=hit[1];
+ render();
+ window.scrollTo(0,0);
+ return true;
+}
+
+/*
+  يرسل الكلام إلى الخادم ليفهم المقصود.
+  الخادم يعيد اقتراح إجراء فقط.
+  لا يتم تنفيذ أي تعديل أو حذف من هذه الدالة.
+*/
+
+async function smartVoiceCommand(command){
+ command=String(command||'').trim();
+
+ if(command.length<2){
+  say('لم أسمع أمرًا واضحًا. حاول مرة أخرى.');
+  return;
+ }
+
+ try{
+  const r=await req('/assistant/command',{
+   q:command
+  },60000);
+
+  if(!r||!r.ok||!r.d){
+   console.warn('AI command endpoint unavailable:',r);
+   if(!localVoiceCommand(command))
+    say('لم أتمكن من فهم الأمر. حاول صياغته بطريقة أخرى.');
+   return;
+  }
+
+  const d=r.d;
+  const reply=String(d.reply||'').trim();
+
+  /*
+    الإجراءات الحساسة لا تنفذ في هذا الإصدار.
+    نكتفي بإبلاغ المستخدم بأن الأمر يحتاج إلى تأكيد.
+  */
+
+  if(d.requiresConfirmation){
+   say(
+    (reply?reply+' ':'')+
+    'هذا إجراء يحتاج إلى تأكيد وربط تنفيذي. لم يتم تنفيذ أي تغيير.'
+   );
+   return;
+  }
+
+  if(d.action==='navigate'){
+   const target=String(d.target||'');
+   const allowed=AI_VIEWS;
+
+   if(
+    Object.prototype.hasOwnProperty.call(allowed,target)
+   ){
+    V=allowed[target];
+    render();
+    window.scrollTo(0,0);
+
+    if(reply)say(reply);
+    else say('تم فهم الأمر.');
+    return;
+   }
+
+   if(reply)say(reply);
+   else say('فهمت طلبك، لكن الصفحة المطلوبة غير متاحة.');
+   return;
+  }
+
+  if(d.action==='answer'){
+   if(reply)say(reply);
+   else say('كيف يمكنني مساعدتك؟');
+   return;
+  }
+
+  if(reply){
+   say(reply);
+   return;
+  }
+
+  if(!localVoiceCommand(command))
+   say('لم أفهم الأمر. حاول مرة أخرى.');
+
+ }catch(e){
+  console.error('Smart voice command error:',e);
+
+  if(!localVoiceCommand(command))
+   say('حدث خطأ أثناء فهم الأمر الصوتي.');
+ }
+}
+
 async function voiceCmd(){
  const t=await listen('ar-SA');
 
  if(!t)return;
 
- if(/رجوع|الرئيسية|الرئيسيه|home|back/i.test(t)){
-  V='';
-  render();
-  return;
- }
-
- const hit=(VCMDS[ME.role]||[]).find(c=>c[0].test(t));
-
- if(!hit){
-  toast('لم أفهم الأمر: «'+t+'»');
-  return;
- }
-
- toast('«'+t+'»');
- V=hit[1];
- render();
- window.scrollTo(0,0);
+ await smartVoiceCommand(t);
 }
 
 /* ---------- الأحداث ---------- */
@@ -452,6 +565,7 @@ async function handleHeyABCWake(){
 
   if(command){
    if(TU){
+    // داخل المساعد التعليمي يبقى السؤال مرتبطًا بمحتوى الدرس.
     const field=$('#tqx');
 
     if(field)
@@ -460,21 +574,8 @@ async function handleHeyABCWake(){
     await sendQ(command);
 
    }else{
-    const hit=(VCMDS[ME.role]||[])
-     .find(c=>c[0].test(command));
-
-    if(/رجوع|الرئيسية|الرئيسيه|home|back/i.test(command)){
-     V='';
-     render();
-
-    }else if(hit){
-     V=hit[1];
-     render();
-     window.scrollTo(0,0);
-
-    }else{
-     say('لم أفهم الأمر. حاول مرة أخرى.');
-    }
+    // خارج المساعد التعليمي نستخدم فهم الأوامر الذكي.
+    await smartVoiceCommand(command);
    }
   }
 
