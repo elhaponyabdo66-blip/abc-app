@@ -1,3 +1,4 @@
+
 const MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
 const LIMIT = 4;
 const ITER = 5000;
@@ -85,6 +86,7 @@ export default {
       if (['/lib', '/lib/item', '/lib/publish', '/lib/del', '/play'].includes(p)) return await libx(req, env, u, p, me);
       if (['/ann', '/ann/post', '/ann/del', '/report'].includes(p)) return await school(req, env, u, p, me);
       if (p === '/ask' && post) return await ask(req, env, me);
+      if (p === '/assistant/command' && post) return await assistantCommand(req, env, me);
       if (p.startsWith('/exam/')) return await exam(req, env, u, p, me);
       return J({ error: 'مسار غير معروف' }, 404);
     } catch (e) { return J({ error: String(e) }, 500); }
@@ -629,4 +631,199 @@ async function ask(req, env, me) {
   if (!text) return J({ error: err || 'تعذّر الحصول على إجابة، حاول مرة أخرى' });
   await env.LIMITS.put(kk, String(used + 1), { expirationTtl: 172800 });
   return J({ a: text, left: lim - used - 1 });
+}
+
+/* ---------- مساعد ABC الذكي: تحليل الأوامر ---------- */
+
+async function assistantCommand(req, env, me) {
+  if (!env.GEMINI_API_KEY) {
+    return J({ error: 'مفتاح Gemini غير مضبوط على الخادم' }, 500);
+  }
+
+  const b = await req.json();
+  const command = String(b.command || '').trim().slice(0, 1000);
+
+  if (command.length < 2) {
+    return J({ error: 'لم يصلني أمر واضح. حاول مرة أخرى.' }, 400);
+  }
+
+  const permissions = {
+    admin: [
+      'navigation',
+      'attendance',
+      'publish_announcement',
+      'student_lookup',
+      'reports',
+      'lesson_management',
+      'exam_management',
+      'user_management'
+    ],
+    teacher: [
+      'navigation',
+      'attendance',
+      'publish_announcement',
+      'student_lookup',
+      'lesson_management',
+      'exam_management'
+    ],
+    student: [
+      'navigation',
+      'student_progress',
+      'lesson_questions',
+      'games',
+      'notes',
+      'exams'
+    ],
+    parent: [
+      'navigation',
+      'children_progress',
+      'announcements'
+    ]
+  };
+
+  const allowed = permissions[me.role] || [];
+  const sensitive = [
+    'attendance',
+    'publish_announcement',
+    'lesson_management',
+    'exam_management',
+    'user_management'
+  ];
+
+  const prompt = `
+أنت مساعد صوتي ذكي داخل تطبيق ABC School.
+
+معلومات المستخدم:
+الاسم: ${String(me.name || '').slice(0, 60)}
+الدور: ${me.role}
+
+الأوامر المسموحة لهذا الدور:
+${allowed.join(', ')}
+
+الأمر الذي قاله المستخدم:
+${command}
+
+افهم العربية الفصحى واللهجات العربية المختلفة، حتى لو كان الأمر عاميًا أو غير مرتب.
+
+أعد نتيجة JSON فقط دون Markdown، بهذا الشكل:
+{
+  "reply": "رد عربي مختصر وواضح",
+  "action": "اسم الإجراء",
+  "target": "الصف أو اسم الصفحة أو الهدف إن وجد"
+}
+
+القواعد:
+1. اختر action واحدًا فقط من قائمة الأوامر المسموحة.
+2. إذا لم يكن الأمر واضحًا، استخدم action = "none".
+3. لا تخترع أسماء طلاب أو درجات أو بيانات.
+4. لا تدّع أنك نفذت إجراءً.
+5. لا تنفذ أي عملية بنفسك.
+6. لا تسمح للمستخدم بتجاوز صلاحيات دوره.
+7. إذا طلب المستخدم حذفًا أو نشرًا أو تعديلًا، حدد الإجراء فقط ولا تنفذه.
+8. اجعل الرد باللغة العربية.
+`;
+
+  const list = env.MODEL ? [env.MODEL, ...MODELS] : MODELS;
+  let answer = '', err = '';
+
+  for (const model of [...new Set(list)]) {
+    try {
+      const response = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models/' +
+        model + ':generateContent',
+        {
+          method: 'POST',
+          headers: {
+            'x-goog-api-key': env.GEMINI_API_KEY,
+            'content-type': 'application/json'
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              temperature: 0.2,
+              maxOutputTokens: 300
+            }
+          }),
+          signal: AbortSignal.timeout(25000)
+        }
+      );
+
+      const data = await response.json();
+      const output = (data.candidates?.[0]?.content?.parts || [])
+        .map(part => part.text || '')
+        .join('');
+
+      if (response.ok && output) {
+        answer = output;
+        break;
+      }
+
+      err = data.error?.message || ('status ' + response.status);
+      if (!response.ok && ![429, 500, 502, 503, 504].includes(response.status)) break;
+    } catch (e) {
+      err = String(e);
+    }
+  }
+
+  if (!answer) {
+    return J({
+      error: 'تعذر فهم الأمر حاليًا',
+      detail: err.slice(0, 200)
+    }, 502);
+  }
+
+  try {
+    answer = answer.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
+    const result = JSON.parse(answer);
+
+    const actions = [
+      'navigation',
+      'attendance',
+      'publish_announcement',
+      'student_lookup',
+      'reports',
+      'lesson_management',
+      'exam_management',
+      'user_management',
+      'student_progress',
+      'lesson_questions',
+      'games',
+      'notes',
+      'exams',
+      'children_progress',
+      'announcements',
+      'none'
+    ];
+
+    let action = String(result.action || 'none');
+    if (!actions.includes(action) || !allowed.includes(action)) {
+      action = 'none';
+    }
+
+    const needsConfirmation = sensitive.includes(action);
+
+    let reply = String(result.reply || 'كيف يمكنني مساعدتك؟')
+      .replace(/[*_#`<>]/g, '')
+      .slice(0, 500);
+
+    if (action === 'none') {
+      reply = 'لم أفهم المطلوب بدقة. وضّح لي الأمر من فضلك.';
+    } else if (needsConfirmation) {
+      reply += ' لن أنفذ هذا الإجراء قبل عرض التفاصيل والحصول على تأكيدك.';
+    }
+
+    return J({
+      ok: true,
+      reply,
+      action,
+      target: String(result.target || '').slice(0, 150),
+      requiresConfirmation: needsConfirmation,
+      executed: false
+    });
+  } catch (e) {
+    return J({
+      error: 'وصل رد غير مفهوم من خدمة الذكاء الاصطناعي. حاول مرة أخرى.'
+    }, 502);
+  }
 }
