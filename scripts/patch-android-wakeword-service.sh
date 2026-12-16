@@ -9,98 +9,127 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
-root = Path("android/app/src/main")
-manifest = root / "AndroidManifest.xml"
-java_root = root / "java"
+ROOT = Path("android")
+APP = ROOT / "app"
+SRC = APP / "src/main"
+JAVA = SRC / "java"
+ROOT_GRADLE = ROOT / "build.gradle"
+APP_GRADLE = APP / "build.gradle"
+MANIFEST = SRC / "AndroidManifest.xml"
 
-if not manifest.exists():
-    raise SystemExit("ERROR: AndroidManifest.xml not found.")
+for file in (ROOT_GRADLE, APP_GRADLE, MANIFEST):
+    if not file.exists():
+        raise SystemExit(f"ERROR: Missing {file}")
 
-# Find Kotlin or Java MainActivity.
+# -------------------------------------------------
+# 1. Enable Kotlin compiler in the generated project
+# -------------------------------------------------
+
+root_gradle = ROOT_GRADLE.read_text()
+app_gradle = APP_GRADLE.read_text()
+
+kotlin_classpath = (
+    "classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.0.21'"
+)
+
+if "kotlin-gradle-plugin" not in root_gradle:
+    dep_match = re.search(
+        r'buildscript\s*\{[\s\S]*?\bdependencies\s*\{',
+        root_gradle
+    )
+    if not dep_match:
+        raise SystemExit(
+            "ERROR: Cannot find buildscript dependencies in root build.gradle"
+        )
+
+    pos = dep_match.end()
+    root_gradle = (
+        root_gradle[:pos] +
+        "\n        " + kotlin_classpath +
+        root_gradle[pos:]
+    )
+
+if not re.search(
+    r'apply\s+plugin\s*:\s*[\'"]kotlin-android[\'"]',
+    app_gradle
+):
+    if "com.android.application" not in app_gradle:
+        raise SystemExit(
+            "ERROR: Cannot find Android application plugin."
+        )
+
+    app_gradle = (
+        "apply plugin: 'kotlin-android'\n" + app_gradle
+    )
+
+ROOT_GRADLE.write_text(root_gradle)
+APP_GRADLE.write_text(app_gradle)
+
+# -------------------------------------------------
+# 2. Locate MainActivity
+# -------------------------------------------------
+
 main_files = (
-    list(java_root.rglob("MainActivity.kt")) +
-    list(java_root.rglob("MainActivity.java"))
+    list(JAVA.rglob("MainActivity.kt")) +
+    list(JAVA.rglob("MainActivity.java"))
 )
 
 if len(main_files) != 1:
     raise SystemExit(
-        "ERROR: Expected exactly one MainActivity.kt or MainActivity.java. "
-        f"Found: {len(main_files)}"
+        "ERROR: Expected exactly one MainActivity. "
+        f"Found {len(main_files)}"
     )
 
 main = main_files[0]
 main_text = main.read_text()
 
-match = re.search(r'^\s*package\s+([\w.]+)', main_text, re.M)
+match = re.search(
+    r'^\s*package\s+([\w.]+)',
+    main_text,
+    re.M
+)
+
 if not match:
-    raise SystemExit("ERROR: Could not detect Android package.")
+    raise SystemExit("ERROR: Cannot detect MainActivity package.")
 
 package = match.group(1)
 java_dir = main.parent
 
-# Register Capacitor plugin in MainActivity.
-if main.suffix == ".kt":
+# -------------------------------------------------
+# 3. Register HeyAbcPlugin
+# -------------------------------------------------
 
-    if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
+if main.suffix == ".java":
 
-        if re.search(r'override\s+fun\s+onCreate\s*\(', main_text):
-
-            if "super.onCreate(savedInstanceState)" not in main_text:
-                raise SystemExit("ERROR: Cannot safely patch Kotlin onCreate.")
-
-            main_text = main_text.replace(
-                "super.onCreate(savedInstanceState)",
-                "registerPlugin(HeyAbcPlugin::class.java)\n        super.onCreate(savedInstanceState)",
-                1
-            )
-
-        else:
-            pattern = r'class\s+MainActivity\s*:\s*BridgeActivity\s*\(\s*\)\s*(?:\{\s*\})?'
-
-            body = """class MainActivity : BridgeActivity() {
-    override fun onCreate(savedInstanceState: android.os.Bundle?) {
-        registerPlugin(HeyAbcPlugin::class.java)
-        super.onCreate(savedInstanceState)
-    }
-}"""
-
-            if not re.search(pattern, main_text):
-                raise SystemExit("ERROR: Unexpected Kotlin MainActivity structure.")
-
-            main_text = re.sub(
-                pattern,
-                body,
-                main_text,
-                count=1
-            )
-
-else:
+    if "import com.getcapacitor.BridgeActivity;" not in main_text:
+        main_text = main_text.replace(
+            match.group(0),
+            match.group(0) +
+            "\n\nimport com.getcapacitor.BridgeActivity;",
+            1
+        )
 
     if "registerPlugin(HeyAbcPlugin.class)" not in main_text:
 
-        if "import com.getcapacitor.BridgeActivity;" not in main_text:
-            main_text = main_text.replace(
-                match.group(0),
-                match.group(0) + "\n\nimport com.getcapacitor.BridgeActivity;",
-                1
-            )
-
         if re.search(r'void\s+onCreate\s*\(', main_text):
-
             if "super.onCreate(savedInstanceState);" not in main_text:
-                raise SystemExit("ERROR: Cannot safely patch Java onCreate.")
+                raise SystemExit(
+                    "ERROR: Cannot safely patch Java onCreate."
+                )
 
             main_text = main_text.replace(
                 "super.onCreate(savedInstanceState);",
-                "registerPlugin(HeyAbcPlugin.class);\n        super.onCreate(savedInstanceState);",
+                "registerPlugin(HeyAbcPlugin.class);\n"
+                "        super.onCreate(savedInstanceState);",
                 1
             )
-
         else:
             pattern = r'class\s+MainActivity\s+extends\s+BridgeActivity\s*\{'
 
             if not re.search(pattern, main_text):
-                raise SystemExit("ERROR: Unexpected Java MainActivity structure.")
+                raise SystemExit(
+                    "ERROR: Unexpected Java MainActivity."
+                )
 
             main_text = re.sub(
                 pattern,
@@ -115,23 +144,61 @@ else:
                 count=1
             )
 
-    # Ensure Java source has required BridgeActivity import.
-    if "import com.getcapacitor.BridgeActivity;" not in main_text:
-        main_text = main_text.replace(
-            match.group(0),
-            match.group(0) + "\n\nimport com.getcapacitor.BridgeActivity;",
-            1
-        )
+else:
+
+    if "registerPlugin(HeyAbcPlugin::class.java)" not in main_text:
+
+        if re.search(r'override\s+fun\s+onCreate\s*\(', main_text):
+
+            if "super.onCreate(savedInstanceState)" not in main_text:
+                raise SystemExit(
+                    "ERROR: Cannot safely patch Kotlin onCreate."
+                )
+
+            main_text = main_text.replace(
+                "super.onCreate(savedInstanceState)",
+                "registerPlugin(HeyAbcPlugin::class.java)\n"
+                "        super.onCreate(savedInstanceState)",
+                1
+            )
+
+        else:
+            pattern = (
+                r'class\s+MainActivity\s*:\s*BridgeActivity\s*'
+                r'\(\s*\)\s*(?:\{\s*\})?'
+            )
+
+            if not re.search(pattern, main_text):
+                raise SystemExit(
+                    "ERROR: Unexpected Kotlin MainActivity."
+                )
+
+            body = """class MainActivity : BridgeActivity() {
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        registerPlugin(HeyAbcPlugin::class.java)
+        super.onCreate(savedInstanceState)
+    }
+}"""
+
+            main_text = re.sub(
+                pattern,
+                body,
+                main_text,
+                count=1
+            )
 
 main.write_text(main_text)
 
-# Android permissions and service declaration.
+# -------------------------------------------------
+# 4. Android permissions and service declaration
+# -------------------------------------------------
+
 ET.register_namespace(
     "android",
     "http://schemas.android.com/apk/res/android"
 )
 
-tree = ET.parse(manifest)
+tree = ET.parse(MANIFEST)
 xml_root = tree.getroot()
 android = "{http://schemas.android.com/apk/res/android}"
 
@@ -179,9 +246,16 @@ service.set(android + "stopWithTask", "false")
 service.set(android + "foregroundServiceType", "microphone")
 
 ET.indent(tree, space="    ")
-tree.write(manifest, encoding="utf-8", xml_declaration=True)
+tree.write(
+    MANIFEST,
+    encoding="utf-8",
+    xml_declaration=True
+)
 
-# Native wake-word service.
+# -------------------------------------------------
+# 5. Native wake-word service
+# -------------------------------------------------
+
 service_code = r'''package __PACKAGE__
 
 import android.Manifest
@@ -241,6 +315,7 @@ class HeyAbcWakeWordService : Service() {
         flags: Int,
         startId: Int
     ): Int {
+
         if (running) return START_STICKY
 
         if (
@@ -249,7 +324,6 @@ class HeyAbcWakeWordService : Service() {
                 Manifest.permission.RECORD_AUDIO
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            Log.e(TAG, "Microphone permission not granted")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -268,7 +342,8 @@ class HeyAbcWakeWordService : Service() {
                 )
             }
 
-            val power = getSystemService(POWER_SERVICE) as PowerManager
+            val power =
+                getSystemService(POWER_SERVICE) as PowerManager
 
             wakeLock = power.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
@@ -321,6 +396,7 @@ class HeyAbcWakeWordService : Service() {
     }
 
     private fun startDetection() {
+
         val config = KeywordSpotterConfig(
             featConfig = FeatureConfig(
                 sampleRate = SAMPLE_RATE,
@@ -402,11 +478,11 @@ class HeyAbcWakeWordService : Service() {
                         while (running && kws.isReady(stream)) {
                             kws.decode(stream)
 
-                            val keyword = kws.getResult(stream).keyword
+                            val keyword =
+                                kws.getResult(stream).keyword
 
                             if (keyword.isNotBlank()) {
                                 Log.i(TAG, "Hey ABC detected")
-
                                 kws.reset(stream)
 
                                 sendBroadcast(
@@ -476,7 +552,10 @@ class HeyAbcWakeWordService : Service() {
 }
 '''
 
-# Capacitor plugin connecting Android service to JavaScript.
+# -------------------------------------------------
+# 6. Capacitor JavaScript bridge plugin
+# -------------------------------------------------
+
 plugin_code = r'''package __PACKAGE__
 
 import android.content.BroadcastReceiver
@@ -507,7 +586,10 @@ class HeyAbcPlugin : Plugin() {
     private var receiverRegistered = false
 
     private val wakeReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
+        override fun onReceive(
+            context: Context?,
+            intent: Intent?
+        ) {
             val data = JSObject()
             data.put("keyword", "HEY ABC")
             notifyListeners("wakeWordDetected", data, true)
@@ -627,7 +709,8 @@ class HeyAbcPlugin : Plugin() {
     plugin_code.replace("__PACKAGE__", package)
 )
 
-print("SUCCESS: Hey ABC service and Capacitor plugin created.")
+print("SUCCESS: Hey ABC native service created.")
+print("Kotlin compiler configured.")
 print("Android package:", package)
 PY
 
