@@ -1,55 +1,57 @@
-
 name: Build APK
 
 on:
-  push:
-  workflow_dispatch:
+push:
+workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+build:
+runs-on: ubuntu-latest
 
-    steps:
-      - uses: actions/checkout@v4
+steps:
+  - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
+  - uses: actions/setup-node@v4
+    with:
+      node-version: 20
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
+  - uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: 17
 
-      - name: Install dependencies
-        run: npm install
+  - name: Install dependencies
+    run: npm install
 
-      - name: Build speech bridge
-        run: npm run build:speech
+  - name: Build speech bridge
+    run: npm run build:speech
 
-      - name: Create Android project
-        run: npx cap add android
+  - name: Remove existing Android folder
+    run: rm -rf android
 
-      - name: Configure sherpa-onnx
-        run: bash scripts/patch-android-wakeword.sh
+  - name: Create Android project
+    run: npx cap add android
 
-      - name: Prepare wake word assets
-        run: bash scripts/prepare-wakeword-assets.sh
+  - name: Configure sherpa-onnx
+    run: bash scripts/patch-android-wakeword.sh
 
-      - name: Configure Hey ABC Android service
-        run: bash scripts/patch-android-wakeword-service.sh
+  - name: Prepare wake word assets
+    run: bash scripts/prepare-wakeword-assets.sh
 
-      - name: Sync Capacitor
-        run: npx cap sync android
+  - name: Configure Hey ABC Android service
+    run: bash scripts/patch-android-wakeword-service.sh
 
-      - name: Build APK
-        run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug
+  - name: Sync Capacitor
+    run: npx cap sync android
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: abc-school-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+  - name: Build APK
+    run: |
+      cd android
+      chmod +x gradlew
+      ./gradlew assembleDebug
+
+  - name: Upload APK
+    uses: actions/upload-artifact@v4
+    with:
+      name: abc-school-apk
+      path: android/app/build/outputs/apk/debug/app-debug.apk
