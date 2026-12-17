@@ -640,8 +640,8 @@ async function ask(req, env, me) {
 /* ---------- مساعد ABC الذكي: تحليل الأوامر ---------- */
 
 const PERMISSIONS = {
-  admin: ['navigation', 'attendance', 'publish_announcement', 'student_lookup', 'reports', 'lesson_management', 'exam_management', 'user_management'],
-  teacher: ['navigation', 'attendance', 'publish_announcement', 'student_lookup', 'lesson_management', 'exam_management'],
+  admin: ['navigation', 'attendance', 'attendance_query', 'publish_announcement', 'student_lookup', 'reports', 'lesson_management', 'exam_management', 'user_management'],
+  teacher: ['navigation', 'attendance', 'attendance_query', 'publish_announcement', 'student_lookup', 'lesson_management', 'exam_management'],
   student: ['navigation', 'student_progress', 'lesson_questions', 'games', 'notes', 'exams'],
   parent: ['navigation', 'children_progress', 'announcements']
 };
@@ -670,6 +670,39 @@ const TARGETS = {
   kids: 'kids', 'الأبناء': 'kids', 'الابناء': 'kids'
 };
 
+const STAGE_NAMES = ['الصف الأول أساسي', 'الصف الثاني أساسي', 'الصف الثالث أساسي', 'الصف الرابع أساسي', 'الصف الخامس أساسي', 'الصف السادس أساسي', 'الصف السابع أساسي', 'الصف الثامن أساسي', 'الصف التاسع أساسي', 'الأول الثانوي', 'الثاني الثانوي', 'الثالث الثانوي'];
+const QWORD = { a: 'المتغيبون', l: 'المتأخرون', e: 'الغائبون بعذر', p: 'الحاضرون' };
+
+/* استعلام الحضور: قراءة فقط من قاعدة البيانات، للمدير والمعلم */
+async function attendanceQuery(env, p) {
+  const day = p.day || dayNow(), st = p.status || 'a';
+  const when = day === dayNow() ? 'اليوم' : 'بتاريخ ' + day;
+  const sName = p.stage == null ? '' : (STAGE_NAMES[p.stage] || 'الصف المحدد');
+  const args = p.stage == null ? [day] : [day, p.stage];
+  const stg = p.stage == null ? '' : ' AND u.stage=?';
+  const tot = await env.DB.prepare('SELECT COUNT(*) AS c FROM attendance a JOIN users u ON u.id=a.student_id WHERE a.day=? AND u.active=1' + stg).bind(...args).first();
+  if (!tot || !tot.c) return { reply: 'لم يُسجَّل الحضور ' + when + (sName ? ' في ' + sName : '') + ' بعد.', data: { day, status: st, total: 0, groups: [] } };
+  const rows = (await env.DB.prepare('SELECT u.name AS name, u.stage AS stage FROM attendance a JOIN users u ON u.id=a.student_id WHERE a.day=? AND a.status=? AND u.active=1' + stg + ' ORDER BY u.stage, u.name LIMIT 300')
+    .bind(...(p.stage == null ? [day, st] : [day, st, p.stage])).all()).results;
+  const groups = [];
+  rows.forEach(r => {
+    let g = groups.find(x => x.stage === r.stage);
+    if (!g) { g = { stage: r.stage, label: STAGE_NAMES[r.stage] || 'بدون صف', names: [] }; groups.push(g); }
+    g.names.push(r.name);
+  });
+  const head = QWORD[st] + ' ' + when + (sName ? ' في ' + sName : '');
+  if (!rows.length) return { reply: 'لا يوجد ' + (st === 'a' ? 'متغيبون' : st === 'l' ? 'متأخرون' : st === 'e' ? 'غائبون بعذر' : 'حاضرون') + ' ' + when + (sName ? ' في ' + sName : '') + '.', data: { day, status: st, total: tot.c, groups } };
+  let reply;
+  if (st === 'p') {
+    reply = head + ': ' + rows.length + ' طالبًا. ' + groups.map(g => g.label + ' ' + g.names.length).join('، ') + '.';
+  } else {
+    let left = 25;
+    const parts = groups.map(g => { const take = g.names.slice(0, Math.max(left, 0)); left -= take.length; return take.length ? g.label + ': ' + take.join('، ') : ''; }).filter(Boolean);
+    reply = head + '، وعددهم ' + rows.length + '. ' + parts.join('. ') + (rows.length > 25 ? '. وآخرون، راجع صفحة الحضور للقائمة الكاملة.' : '.');
+  }
+  return { reply, data: { day, status: st, total: tot.c, groups } };
+}
+
 /* تنظيف بيانات الأمر التنفيذي القادمة من النموذج قبل إرسالها للتطبيق */
 function cleanParams(intent, p) {
   p = p && typeof p === 'object' ? p : {};
@@ -686,6 +719,9 @@ function cleanParams(intent, p) {
       rest_status: st.includes(p.rest_status) ? p.rest_status : null,
       day: okDay(p.day) ? String(p.day) : null
     };
+  }
+  if (intent === 'attendance_query') {
+    return { stage: stg(p.stage), day: okDay(p.day) ? String(p.day) : null, status: st.includes(p.status) ? p.status : 'a' };
   }
   if (intent === 'exam_management') {
     const c = String(p.code || '').trim();
@@ -757,6 +793,8 @@ kids = الأبناء
 - publish_announcement: {"title":"عنوان قصير","body":"نص الإعلان","stage":رقم الصف أو null لكل الصفوف}
 - attendance: {"stage":رقم الصف,"status":"p حاضر أو a غائب أو l متأخر أو e بعذر","names":["أسماء الطلاب"],"rest_status":"p أو a أو null","day":"YYYY-MM-DD أو null"}
 - exam_management: {"op":"close","code":"رمز الامتحان من 6 أرقام"}
+- attendance_query: {"stage":رقم الصف أو null لكل الصفوف,"day":"YYYY-MM-DD أو null لليوم","status":"a متغيب أو l متأخر أو e بعذر أو p حاضر"}
+للسؤال عن المتغيبين أو المتأخرين (مثل: من المتغيب اليوم؟) استخدم attendance_query، وهو استعلام فقط ولا يسجّل شيئًا. أما تسجيل الغياب فيستخدم attendance.
 أرقام الصفوف: الأول=0 والثاني=1 والثالث=2 والرابع=3 والخامس=4 والسادس=5 والسابع=6 والثامن=7 والتاسع=8 والأول الثانوي=9 والثاني الثانوي=10 والثالث الثانوي=11.
 إذا نقصت معلومة أساسية فاستخدم action = none واطلب المعلومة الناقصة في reply.
 `;
@@ -786,6 +824,16 @@ kids = الأبناء
 
   if (intent === 'navigation' && target && !(PAGES[me.role] || []).includes(target)) {
     return J({ ok: true, reply: 'هذه الصفحة غير متاحة لحسابك.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+  }
+
+  if (intent === 'attendance_query') {
+    try {
+      const q = await attendanceQuery(env, cleanParams(intent, result.params));
+      return J({ ok: true, reply: q.reply, action: 'answer', intent, target: '', data: q.data, requiresConfirmation: false, executed: true });
+    } catch (e) {
+      console.error(e);
+      return J({ ok: true, reply: 'تعذّر جلب بيانات الحضور الآن.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+    }
   }
 
   const needsConfirmation = SENSITIVE.includes(intent);
