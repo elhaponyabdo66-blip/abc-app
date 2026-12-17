@@ -1,8 +1,8 @@
-
 const MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
 const LIMIT = 4;
 const ITER = 5000;
 const TTL = 30 * 86400 * 1000;
+const GEM = 'https://generativelanguage.googleapis.com/v1beta/models/';
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'content-type,authorization,x-uid',
@@ -16,9 +16,12 @@ const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,
 const ub64u = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const rid = n => hex(crypto.getRandomValues(new Uint8Array(n)));
 const eq = (a, b) => { if (a.length !== b.length) return false; let r = 0; for (let i = 0; i < a.length; i++) r |= a.charCodeAt(i) ^ b.charCodeAt(i); return r === 0; };
-const normU = s => String(s || '').trim().toLowerCase();
+const normU = s => String(s || '').trim().toLowerCase().slice(0, 64);
 const pub = u => ({ id: u.id, role: u.role, username: u.username, name: u.name, stage: u.stage, must_change: u.must_change });
 const ROLES = ['admin', 'teacher', 'student', 'parent'];
+const body = async req => { try { const b = await req.json(); return b && typeof b === 'object' ? b : {}; } catch (e) { return {}; } };
+const intOrNull = x => (x !== null && x !== undefined && x !== '' && Number.isInteger(+x)) ? +x : null;
+const fit = m => { for (const k of ['t', 'a']) { if (enc.encode(JSON.stringify(m)).length <= 1000) break; delete m[k]; } return m; };
 
 async function pbk(pw, salt, iter) {
   const k = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']);
@@ -30,7 +33,7 @@ async function hashPw(pw) {
 }
 async function checkPw(pw, u) {
   const [it, h] = String(u.hash).split('$');
-  return eq(hex(await pbk(pw, unhex(u.salt), +it)), h);
+  return eq(hex(await pbk(pw, unhex(u.salt), +it)), h || '');
 }
 const hmKey = env => crypto.subtle.importKey('raw', enc.encode(env.SESSION_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
 async function mint(env, u) {
@@ -61,10 +64,32 @@ function checkNew(b) {
 }
 async function createUser(env, b, role, mustChange) {
   const id = 'u' + rid(7), h = await hashPw(String(b.password));
-  const stage = Number.isInteger(+b.stage) && b.stage !== '' && b.stage !== null && b.stage !== undefined ? +b.stage : null;
+  const stage = role === 'student' ? intOrNull(b.stage) : null;
   await env.DB.prepare('INSERT INTO users (id,role,username,name,salt,hash,stage,phone,must_change,active,created) VALUES (?,?,?,?,?,?,?,?,?,1,?)')
-    .bind(id, role, normU(b.username), String(b.name).trim(), h.salt, h.hash, role === 'student' ? stage : null, String(b.phone || '').trim().slice(0, 30), mustChange, Date.now()).run();
+    .bind(id, role, normU(b.username), String(b.name).trim(), h.salt, h.hash, stage, String(b.phone || '').trim().slice(0, 30), mustChange, Date.now()).run();
   return { id, role, username: normU(b.username), name: String(b.name).trim(), stage, must_change: mustChange };
+}
+
+/* استدعاء Gemini مع تجربة النماذج بالترتيب */
+async function gemini(env, payload, timeout) {
+  const list = [...new Set(env.MODEL ? [env.MODEL, ...MODELS] : MODELS)];
+  let text = '', err = '';
+  for (const m of list) {
+    try {
+      const r = await fetch(GEM + m + ':generateContent', {
+        method: 'POST',
+        headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(timeout)
+      });
+      const d = await r.json().catch(() => ({}));
+      const t = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
+      if (r.ok && t) { text = t; break; }
+      err = d.error?.message || ('status ' + r.status);
+      if (!r.ok && ![429, 500, 502, 503, 504].includes(r.status)) break;
+    } catch (e) { err = String(e); }
+  }
+  return { text, err };
 }
 
 export default {
@@ -80,7 +105,7 @@ export default {
       if (!me) return J({ error: 'انتهت الجلسة، سجّل الدخول من جديد', auth: 1 }, 401);
       if (p === '/me') return J({ user: pub(me) });
       if (p === '/auth/change' && post) return await change(req, env, me);
-      if (p.startsWith('/admin/')) { if (me.role !== 'admin') return J({ error: 'للإدارة فقط' }, 403); return await admin(req, env, u, p); }
+      if (p.startsWith('/admin/')) { if (me.role !== 'admin') return J({ error: 'للإدارة فقط' }, 403); return await admin(req, env, u, p, me); }
       if (p === '/' && post) { if (me.role !== 'teacher' && me.role !== 'admin') return J({ error: 'للمعلمين فقط' }, 403); return await lesson(req, env, me); }
       if (['/roster', '/att', '/grade', '/grade/del', '/student', '/children', '/alerts'].includes(p)) return await track(req, env, u, p, me);
       if (['/lib', '/lib/item', '/lib/publish', '/lib/del', '/play'].includes(p)) return await libx(req, env, u, p, me);
@@ -89,14 +114,14 @@ export default {
       if (p === '/assistant/command' && post) return await assistantCommand(req, env, me);
       if (p.startsWith('/exam/')) return await exam(req, env, u, p, me);
       return J({ error: 'مسار غير معروف' }, 404);
-    } catch (e) { return J({ error: String(e) }, 500); }
+    } catch (e) { console.error(e); return J({ error: 'خطأ في الخادم' }, 500); }
   }
 };
 
 async function setup(req, env) {
   const ip = req.headers.get('cf-connecting-ip') || 'x';
   if (await gate(env, 'fs:' + ip, 6)) return J({ error: 'محاولات كثيرة. انتظر 15 دقيقة.' }, 429);
-  const b = await req.json();
+  const b = await body(req);
   if (!env.APP_CODE || b.code !== env.APP_CODE) { await bump(env, 'fs:' + ip); return J({ error: 'رمز الإعداد غير صحيح' }, 401); }
   const c = await env.DB.prepare("SELECT COUNT(*) AS c FROM users WHERE role='admin'").first();
   if (c.c > 0) return J({ error: 'تم إعداد المدرسة مسبقًا. سجّل الدخول.' }, 403);
@@ -105,7 +130,8 @@ async function setup(req, env) {
   return J({ token: await mint(env, user), user });
 }
 async function login(req, env) {
-  const b = await req.json(), un = normU(b.username);
+  const b = await body(req), un = normU(b.username);
+  if (!un) return J({ error: 'أدخل اسم المستخدم' }, 400);
   if (await gate(env, 'f:' + un, 8)) return J({ error: 'محاولات كثيرة. انتظر 15 دقيقة ثم أعد المحاولة.' }, 429);
   const row = await env.DB.prepare('SELECT * FROM users WHERE username=?').bind(un).first();
   const ok = row && row.active && await checkPw(String(b.password || ''), row);
@@ -113,7 +139,7 @@ async function login(req, env) {
   return J({ token: await mint(env, row), user: pub(row) });
 }
 async function change(req, env, me) {
-  const b = await req.json(), pw = String(b.password || '');
+  const b = await body(req), pw = String(b.password || '');
   if (pw.length < 6 || pw.length > 64) return J({ error: 'كلمة المرور من 6 إلى 64 حرفًا' }, 400);
   const row = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(me.id).first();
   if (!(await checkPw(String(b.old || ''), row))) return J({ error: 'كلمة المرور الحالية غير صحيحة' }, 401);
@@ -121,7 +147,7 @@ async function change(req, env, me) {
   await env.DB.prepare('UPDATE users SET salt=?,hash=?,must_change=0 WHERE id=?').bind(h.salt, h.hash, me.id).run();
   return J({ ok: true, user: { ...pub(me), must_change: 0 } });
 }
-async function admin(req, env, u, p) {
+async function admin(req, env, u, p, me) {
   if (p === '/admin/users' && req.method === 'GET') {
     const us = (await env.DB.prepare('SELECT id,role,username,name,stage,phone,active,must_change,created FROM users ORDER BY created DESC LIMIT 500').all()).results;
     const ls = (await env.DB.prepare('SELECT parent_id,student_id FROM links').all()).results;
@@ -130,7 +156,7 @@ async function admin(req, env, u, p) {
     return J({ users: us });
   }
   if (req.method !== 'POST') return J({ error: 'مسار غير معروف' }, 404);
-  const b = await req.json();
+  const b = await body(req);
   if (p === '/admin/user') {
     if (!ROLES.includes(b.role)) return J({ error: 'نوع الحساب غير صحيح' }, 400);
     const v = checkNew(b); if (v) return J({ error: v }, 400);
@@ -139,12 +165,13 @@ async function admin(req, env, u, p) {
   }
   if (p === '/admin/reset') {
     const pw = String(b.password || ''); if (pw.length < 6 || pw.length > 64) return J({ error: 'كلمة المرور من 6 إلى 64 حرفًا' }, 400);
+    const row = await env.DB.prepare('SELECT id FROM users WHERE id=?').bind(String(b.id)).first();
+    if (!row) return J({ error: 'الحساب غير موجود' }, 404);
     const h = await hashPw(pw);
-    await env.DB.prepare('UPDATE users SET salt=?,hash=?,must_change=1 WHERE id=?').bind(h.salt, h.hash, String(b.id)).run();
+    await env.DB.prepare('UPDATE users SET salt=?,hash=?,must_change=1 WHERE id=?').bind(h.salt, h.hash, row.id).run();
     return J({ ok: true });
   }
   if (p === '/admin/active') {
-    const me = await who(req, env);
     if (String(b.id) === me.id) return J({ error: 'لا يمكنك تعطيل حسابك' }, 400);
     await env.DB.prepare('UPDATE users SET active=? WHERE id=?').bind(b.active ? 1 : 0, String(b.id)).run();
     return J({ ok: true });
@@ -162,7 +189,7 @@ async function admin(req, env, u, p) {
     if (!row) return J({ error: 'الحساب غير موجود' }, 404);
     const name = b.name === undefined ? null : String(b.name).trim();
     if (name !== null && (name.length < 2 || name.length > 60)) return J({ error: 'الاسم من 2 إلى 60 حرفًا' }, 400);
-    const stage = row.role === 'student' && b.stage !== undefined && b.stage !== null && b.stage !== '' && Number.isInteger(+b.stage) ? +b.stage : null;
+    const stage = row.role === 'student' ? intOrNull(b.stage) : null;
     const phone = b.phone === undefined ? null : String(b.phone).trim().slice(0, 30);
     await env.DB.prepare('UPDATE users SET name=COALESCE(?,name), stage=COALESCE(?,stage), phone=COALESCE(?,phone) WHERE id=?').bind(name, stage, phone, row.id).run();
     return J({ ok: true });
@@ -171,32 +198,20 @@ async function admin(req, env, u, p) {
 }
 
 async function lesson(req, env, me) {
-  const base = 'https://generativelanguage.googleapis.com/v1beta/';
   const day = new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 10);
   const kk = 'u:' + me.id + ':' + day;
   const used = parseInt((await env.LIMITS.get(kk)) || '0', 10);
   if (used >= LIMIT) return J({ error: 'استهلكت تحضيراتك اليومية (' + LIMIT + '). جرّب غدًا.', left: 0 }, 429);
-  const b = await req.json();
-  const parts = [{ text: b.prompt }];
-  if (b.image) parts.push({ inline_data: { mime_type: b.mime || 'image/jpeg', data: b.image } });
-  const list = env.MODEL ? [env.MODEL, ...MODELS] : MODELS;
-  let text = '', err = '';
-  for (const m of list) {
-    try {
-      const r = await fetch(base + 'models/' + m + ':generateContent', {
-        method: 'POST',
-        headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'content-type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } }),
-        signal: AbortSignal.timeout(35000)
-      });
-      const d = await r.json();
-      const t = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
-      if (r.ok && t) { text = t; break; }
-      err = d.error?.message || ('status ' + r.status);
-      if (!r.ok && ![429, 500, 502, 503, 504].includes(r.status)) break;
-    } catch (e) { err = String(e); }
+  const b = await body(req);
+  if (!b.prompt || typeof b.prompt !== 'string') return J({ error: 'لا يوجد نص' }, 400);
+  if (!env.GEMINI_API_KEY) return J({ error: 'مفتاح Gemini غير مضبوط على الخادم' }, 500);
+  const parts = [{ text: b.prompt.slice(0, 30000) }];
+  if (b.image) {
+    if (typeof b.image !== 'string' || b.image.length > 8000000) return J({ error: 'الصورة كبيرة جدًا' }, 413);
+    parts.push({ inline_data: { mime_type: String(b.mime || 'image/jpeg').slice(0, 40), data: b.image } });
   }
-  if (!text) return J({ error: err || 'لا يوجد رد' });
+  const { text, err } = await gemini(env, { contents: [{ parts }], generationConfig: { responseMimeType: 'application/json' } }, 35000);
+  if (!text) return J({ error: err || 'لا يوجد رد' }, 502);
   await env.LIMITS.put(kk, String(used + 1), { expirationTtl: 172800 });
   return J({ text, left: LIMIT - used - 1 });
 }
@@ -214,13 +229,14 @@ async function exam(req, env, u, p, me) {
   const K = env.LIMITS;
   if (p === '/exam/publish' && req.method === 'POST') {
     if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
-    const e = (await req.json()).exam;
+    const e = (await body(req)).exam;
     if (!e || !Array.isArray(e.questions) || !e.questions.length || e.questions.length > 50) return J({ error: 'امتحان غير صالح (من 1 إلى 50 سؤالًا)' }, 400);
+    if (!e.questions.every(q => q && q.id && q.type && Array.isArray(q.v) && q.v.length)) return J({ error: 'أسئلة غير صالحة' }, 400);
     const code = await newCode(env);
     const pubx = {
       title: String(e.title || 'امتحان').slice(0, 100),
       duration: Math.min(Math.max(+e.duration || 30, 5), 240),
-      settings: e.settings || {},
+      settings: e.settings && typeof e.settings === 'object' ? e.settings : {},
       created: Date.now(),
       questions: e.questions.map(q => ({ id: q.id, type: q.type, pts: +q.pts || 1, v: q.v.map(v => ({ q: v.q, options: v.options })) }))
     };
@@ -231,7 +247,7 @@ async function exam(req, env, u, p, me) {
   }
   if (p === '/exam/join' && req.method === 'POST') {
     if (me.role !== 'student') return J({ error: 'الدخول للامتحان بحساب طالب' }, 403);
-    const code = String((await req.json()).code || '').trim();
+    const code = String((await body(req)).code || '').trim();
     if (!/^\d{6}$/.test(code)) return J({ error: 'أدخل رمز الامتحان' }, 400);
     const raw = await K.get('exam:' + code);
     if (!raw) return J({ error: 'رمز الامتحان غير موجود' }, 404);
@@ -248,8 +264,8 @@ async function exam(req, env, u, p, me) {
   }
   if (p === '/exam/submit' && req.method === 'POST') {
     if (me.role !== 'student') return J({ error: 'للطلاب فقط' }, 403);
-    const b = await req.json();
-    const code = String(b.code || '');
+    const b = await body(req);
+    const code = String(b.code || '').slice(0, 20);
     const raw = await K.get('exam:' + code);
     if (!raw) return J({ error: 'الامتحان غير موجود' }, 404);
     const att = JSON.parse((await K.get('att:' + code + ':' + me.id)) || 'null');
@@ -264,33 +280,32 @@ async function exam(req, env, u, p, me) {
       const a = byId[q.id] || {};
       const vi = Math.max(0, Math.min(q.v.length - 1, +a.vi || 0));
       const ms = Math.min(+a.ms || 0, 99999999);
-      if (q.type === 'essay') { essay[q.id] = String(a.a || '').slice(0, 2000); ans.push({ vi, a: 'e', ms }); return; }
+      if (q.type === 'essay') { essay[q.id] = String(a.a || '').slice(0, 2000); essayMax += q.pts; ans.push({ vi, a: 'e', ms }); return; }
       max += q.pts;
       const k = ex.key[q.id] ? ex.key[q.id][vi] : null;
       const ok = a.a !== undefined && a.a !== null && a.a === k;
       if (ok) score += q.pts;
       ans.push({ vi, a: a.a == null ? '-' : (typeof a.a === 'boolean' ? (a.a ? 1 : 0) : a.a), ms });
     });
-    ex.pub.questions.forEach(q => { if (q.type === 'essay') essayMax += q.pts; });
     const late = Date.now() - att.start > ex.pub.duration * 60000 + 30000;
-    const lg = b.log || {};
+    const lg = b.log && typeof b.log === 'object' ? b.log : {};
     const ex2 = (Array.isArray(lg.exits) ? lg.exits : []).slice(0, 30).map(x => Math.round((+x || 0) / 1000));
-    const meta = {
+    const meta = fit({
       n: att.name, u: me.id, s: score, m: max, e: essayMax, st: att.start, en: Date.now(), l: late ? 1 : 0,
       x: ex2.length, aw: Math.round((+lg.away || 0) / 1000), p: Math.min(+lg.paste || 0, 99), r: String(b.reason || '').slice(0, 12),
       a: ans.map(x => x.vi + '.' + x.a).join(','), t: ans.map(x => Math.round(x.ms / 1000)).join(',')
-    };
+    });
     await K.put('res:' + code + ':' + me.id, JSON.stringify({ essay, exits: ex2 }), { expirationTtl: 60 * 86400, metadata: meta });
     if (max > 0) {
       try {
         await env.DB.prepare("INSERT INTO grades (id,student_id,subject,title,score,max,day,src,by_id,ts) VALUES (?,?,NULL,?,?,?,?,'exam',NULL,?)")
           .bind('g' + rid(7), me.id, ex.pub.title, score, max, dayNow(), Date.now()).run();
-      } catch (e) { }
+      } catch (e) { console.error(e); }
     }
     const show = !!(ex.pub.settings && ex.pub.settings.showResult);
     return J(show ? { done: true, score, max, essayMax } : { done: true });
   }
-  const code = u.searchParams.get('code') || '';
+  const code = (u.searchParams.get('code') || '').slice(0, 20);
   const raw = await K.get('exam:' + code);
   if (p === '/exam/results' && req.method === 'GET') {
     if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
@@ -320,7 +335,7 @@ async function exam(req, env, u, p, me) {
   }
   if (p === '/exam/close' && req.method === 'POST') {
     if (!isT(me)) return J({ error: 'للمعلمين فقط' }, 403);
-    const c = String((await req.json()).code || '');
+    const c = String((await body(req)).code || '').slice(0, 20);
     const r2 = await K.get('exam:' + c);
     if (!r2) return J({ error: 'الامتحان غير موجود' }, 404);
     const ex = JSON.parse(r2);
@@ -369,27 +384,30 @@ async function track(req, env, u, p, me) {
     const att = (await db.prepare('SELECT day,status FROM attendance WHERE student_id=? ORDER BY day DESC LIMIT 120').bind(id).all()).results;
     const grades = (await db.prepare('SELECT id,subject,title,score,max,day,src FROM grades WHERE student_id=? ORDER BY day DESC, ts DESC LIMIT 100').bind(id).all()).results;
     let play = null;
-    try { play = await playStats(db, id); } catch (e) { }
+    try { play = await playStats(db, id); } catch (e) { console.error(e); }
     return J({ user: st, att, grades, alerts: alertsFor(att, grades), play });
   }
   if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
   if (p === '/roster' && get) {
-    const stage = u.searchParams.get('stage');
-    const r = stage === null || stage === ''
+    const sv = u.searchParams.get('stage');
+    if (sv !== null && sv !== '' && !Number.isInteger(+sv)) return J({ error: 'صف غير صحيح' }, 400);
+    const r = sv === null || sv === ''
       ? await db.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 ORDER BY name LIMIT 500").all()
-      : await db.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 AND stage=? ORDER BY name LIMIT 500").bind(+stage).all();
+      : await db.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 AND stage=? ORDER BY name LIMIT 500").bind(+sv).all();
     return J({ students: r.results });
   }
   if (p === '/att' && get) {
-    const day = u.searchParams.get('day') || dayNow(), stage = +u.searchParams.get('stage');
+    const day = u.searchParams.get('day') || dayNow(), sv = u.searchParams.get('stage');
     if (!okDay(day)) return J({ error: 'تاريخ غير صحيح' }, 400);
+    if (sv === null || sv === '' || !Number.isInteger(+sv)) return J({ error: 'اختر الصف' }, 400);
+    const stage = +sv;
     const sts = (await db.prepare("SELECT id,name FROM users WHERE role='student' AND active=1 AND stage=? ORDER BY name LIMIT 500").bind(stage).all()).results;
     const ms = (await db.prepare('SELECT student_id,status,note FROM attendance WHERE day=?').bind(day).all()).results;
     const by = {}; ms.forEach(m => by[m.student_id] = m);
     return J({ day, students: sts.map(s => ({ id: s.id, name: s.name, status: by[s.id] ? by[s.id].status : null, note: by[s.id] ? by[s.id].note : '' })) });
   }
   if (p === '/att' && req.method === 'POST') {
-    const b = await req.json();
+    const b = await body(req);
     if (!okDay(b.day)) return J({ error: 'تاريخ غير صحيح' }, 400);
     const list = (Array.isArray(b.marks) ? b.marks : []).slice(0, 300).filter(m => m && ['p', 'a', 'l', 'e'].includes(m.s));
     if (!list.length) return J({ error: 'لا توجد بيانات' }, 400);
@@ -400,20 +418,20 @@ async function track(req, env, u, p, me) {
     return J({ saved: ok.length });
   }
   if (p === '/grade' && req.method === 'POST') {
-    const b = await req.json();
+    const b = await body(req);
     const score = +b.score, max = +b.max, title = String(b.title || '').trim().slice(0, 60);
     const day = b.day ? String(b.day) : dayNow();
     if (!title || !isFinite(score) || !isFinite(max) || max <= 0 || max > 1000 || score < 0 || score > max) return J({ error: 'تحقق من العنوان والدرجة والدرجة العظمى' }, 400);
     if (!okDay(day)) return J({ error: 'تاريخ غير صحيح' }, 400);
     const st = await db.prepare("SELECT id FROM users WHERE id=? AND role='student'").bind(String(b.student)).first();
     if (!st) return J({ error: 'اختر طالبًا' }, 400);
-    const sub = Number.isInteger(+b.subject) && b.subject !== null && b.subject !== '' ? +b.subject : null;
+    const sub = intOrNull(b.subject);
     const id = 'g' + rid(7);
     await db.prepare('INSERT INTO grades (id,student_id,subject,title,score,max,day,src,by_id,ts) VALUES (?,?,?,?,?,?,?,NULL,?,?)').bind(id, st.id, sub, title, score, max, day, me.id, Date.now()).run();
     return J({ id });
   }
   if (p === '/grade/del' && req.method === 'POST') {
-    const b = await req.json();
+    const b = await body(req);
     const g = await db.prepare('SELECT id,src,by_id FROM grades WHERE id=?').bind(String(b.id)).first();
     if (!g) return J({ error: 'غير موجود' }, 404);
     if (me.role !== 'admin' && (g.src || g.by_id !== me.id)) return J({ error: 'لا يمكنك حذف هذه الدرجة' }, 403);
@@ -462,7 +480,7 @@ function cleanPlan(p, withQ) {
   if (withQ !== false) {
     const q = p.questions || {};
     out.questions = {
-      mcq: arr(q.mcq, 20).filter(m => m && m.q && Array.isArray(m.options) && m.options.length >= 2 && Number.isInteger(m.answer) && m.answer >= 0 && m.answer < m.options.length)
+      mcq: arr(q.mcq, 20).filter(m => m && m.q && Array.isArray(m.options) && m.options.length >= 2 && Number.isInteger(m.answer) && m.answer >= 0 && m.answer < Math.min(m.options.length, 6))
         .map(m => ({ q: str(m.q, 300), options: m.options.slice(0, 6).map(o => str(o, 150)), answer: m.answer })),
       tf: arr(q.tf, 20).filter(m => m && m.q && typeof m.answer === 'boolean').map(m => ({ q: str(m.q, 300), answer: m.answer }))
     };
@@ -476,6 +494,7 @@ async function libx(req, env, u, p, me) {
   if (p === '/lib' && get) {
     let stage = u.searchParams.get('stage');
     if (me.role === 'student') { if (me.stage === null || me.stage === undefined) return J({ list: [] }); stage = String(me.stage); }
+    if (stage !== null && stage !== '' && !Number.isInteger(+stage)) return J({ error: 'صف غير صحيح' }, 400);
     const base = 'SELECT l.id,l.stage,l.subject,l.title,l.ts,u.name AS owner FROM lib l LEFT JOIN users u ON u.id=l.owner';
     const r = stage === null || stage === ''
       ? await db.prepare(base + ' ORDER BY l.ts DESC LIMIT 100').all()
@@ -490,7 +509,7 @@ async function libx(req, env, u, p, me) {
   }
   if (p === '/play' && req.method === 'POST') {
     if (me.role !== 'student') return J({ error: 'للطلاب فقط' }, 403);
-    const b = await req.json();
+    const b = await body(req);
     const game = String(b.game), score = Math.round(+b.score), max = Math.round(+b.max);
     if (!CAP[game] || !isFinite(score) || !isFinite(max) || max < 1 || max > 50 || score < 0 || score > max) return J({ error: 'بيانات غير صحيحة' }, 400);
     const it = await db.prepare('SELECT id,stage FROM lib WHERE id=?').bind(String(b.lib)).first();
@@ -505,19 +524,19 @@ async function libx(req, env, u, p, me) {
   }
   if (me.role !== 'teacher' && me.role !== 'admin') return J({ error: 'للمعلمين فقط' }, 403);
   if (p === '/lib/publish' && req.method === 'POST') {
-    const b = await req.json();
-    const stage = Number.isInteger(+b.stage) ? +b.stage : -1;
+    const b = await body(req);
+    const stage = Number.isInteger(+b.stage) && b.stage !== null && b.stage !== '' ? +b.stage : -1;
     if (stage < 0 || stage > 40 || !b.plan || typeof b.plan !== 'object') return J({ error: 'بيانات غير صحيحة' }, 400);
     const plan = cleanPlan(b.plan, b.withQ);
     if (!plan.explanation.length && !plan.concepts.length) return J({ error: 'الدرس فارغ' }, 400);
     const title = String(b.title || '').trim().slice(0, 100) || 'درس';
-    const sub = Number.isInteger(+b.subject) && b.subject !== null && b.subject !== '' ? +b.subject : null;
+    const sub = intOrNull(b.subject);
     const id = 'l' + rid(7);
     await db.prepare('INSERT INTO lib (id,owner,stage,subject,title,lang,plan,ts) VALUES (?,?,?,?,?,?,?,?)').bind(id, me.id, stage, sub, title, String(b.lang || '').slice(0, 8), JSON.stringify(plan), Date.now()).run();
     return J({ id });
   }
   if (p === '/lib/del' && req.method === 'POST') {
-    const b = await req.json();
+    const b = await body(req);
     const it = await db.prepare('SELECT id,owner FROM lib WHERE id=?').bind(String(b.id)).first();
     if (!it) return J({ error: 'غير موجود' }, 404);
     if (me.role !== 'admin' && it.owner !== me.id) return J({ error: 'ليس درسك' }, 403);
@@ -557,18 +576,18 @@ async function school(req, env, u, p, me) {
   }
   if (p === '/ann/post' && req.method === 'POST') {
     if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
-    const b = await req.json();
-    const title = String(b.title || '').trim().slice(0, 100), body = String(b.body || '').trim().slice(0, 1500);
-    if (title.length < 2 || !body) return J({ error: 'اكتب عنوانًا ونصًا للإعلان' }, 400);
+    const b = await body(req);
+    const title = String(b.title || '').trim().slice(0, 100), text = String(b.body || '').trim().slice(0, 1500);
+    if (title.length < 2 || !text) return J({ error: 'اكتب عنوانًا ونصًا للإعلان' }, 400);
     const stage = b.stage === null || b.stage === undefined || b.stage === '' ? null : (Number.isInteger(+b.stage) && +b.stage >= 0 && +b.stage <= 40 ? +b.stage : -1);
     if (stage === -1) return J({ error: 'صف غير صحيح' }, 400);
     const id = 'a' + rid(7);
-    await db.prepare('INSERT INTO ann (id,author,stage,title,body,ts) VALUES (?,?,?,?,?,?)').bind(id, me.id, stage, title, body, Date.now()).run();
+    await db.prepare('INSERT INTO ann (id,author,stage,title,body,ts) VALUES (?,?,?,?,?,?)').bind(id, me.id, stage, title, text, Date.now()).run();
     return J({ id });
   }
   if (p === '/ann/del' && req.method === 'POST') {
     if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
-    const b = await req.json();
+    const b = await body(req);
     const a = await db.prepare('SELECT id,author FROM ann WHERE id=?').bind(String(b.id)).first();
     if (!a) return J({ error: 'غير موجود' }, 404);
     if (me.role !== 'admin' && a.author !== me.id) return J({ error: 'ليس إعلانك' }, 403);
@@ -579,7 +598,7 @@ async function school(req, env, u, p, me) {
     if (me.role !== 'admin') return J({ error: 'للإدارة فقط' }, 403);
     const out = {}, q = async (sql, ...a) => (await db.prepare(sql).bind(...a).all()).results;
     out.users = await q('SELECT role, COUNT(*) AS c FROM users WHERE active=1 GROUP BY role');
-    const tryq = async (k, f, d) => { try { out[k] = await f(); } catch (e) { out[k] = d; } };
+    const tryq = async (k, f, d) => { try { out[k] = await f(); } catch (e) { console.error(e); out[k] = d; } };
     await tryq('attToday', () => q('SELECT u.stage AS stage, a.status AS status, COUNT(*) AS c FROM attendance a JOIN users u ON u.id=a.student_id WHERE a.day=? GROUP BY u.stage, a.status', dayNow()), []);
     await tryq('att7', () => q('SELECT status, COUNT(*) AS c FROM attendance WHERE day>=? GROUP BY status', dayAgo(6)), []);
     await tryq('grades', () => q('SELECT u.stage AS stage, AVG(g.score*100.0/g.max) AS avg, COUNT(*) AS n FROM grades g JOIN users u ON u.id=g.student_id WHERE g.max>0 AND g.day>=? GROUP BY u.stage ORDER BY u.stage', dayAgo(90)), []);
@@ -593,7 +612,8 @@ async function school(req, env, u, p, me) {
 
 async function ask(req, env, me) {
   if (me.role === 'parent') return J({ error: 'غير متاح' }, 403);
-  const db = env.DB, b = await req.json();
+  if (!env.GEMINI_API_KEY) return J({ error: 'مفتاح Gemini غير مضبوط على الخادم' }, 500);
+  const db = env.DB, b = await body(req);
   const q = String(b.q || '').trim().slice(0, 300);
   if (q.length < 2) return J({ error: 'اكتب سؤالك' }, 400);
   const lim = me.role === 'student' ? 10 : 30, kk = 'q:' + me.id + ':' + dayNow();
@@ -610,74 +630,79 @@ async function ask(req, env, me) {
     '- إن لم يكن الجواب في الدرس فقل ذلك بوضوح، وأعطِ معلومة عامة قصيرة فقط إن كنت متأكدًا منها علميًا، ثم انصحه بسؤال معلمه. لا تخترع معلومات.\n' +
     '- لا تحل الواجبات أو الامتحانات بدل الطالب؛ ساعده على الفهم بإرشاده خطوة بخطوة.\n- لا تستخدم أي رموز تنسيق (نجوم أو عناوين أو قوائم)، لأن الإجابة ستُقرأ بصوت عالٍ. اكتب جملًا عادية فقط.\n\n' +
     'محتوى الدرس:\n' + ctx + '\n\n' + (hist ? 'المحادثة السابقة:\n' + hist + '\n\n' : '') + 'سؤال الطالب: ' + q;
-  const list = env.MODEL ? [env.MODEL, ...MODELS] : MODELS;
-  let text = '', err = '';
-  for (const m of list) {
-    try {
-      const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + m + ':generateContent', {
-        method: 'POST',
-        headers: { 'x-goog-api-key': env.GEMINI_API_KEY, 'content-type': 'application/json' },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 500 } }),
-        signal: AbortSignal.timeout(30000)
-      });
-      const d = await r.json();
-      const t = (d.candidates?.[0]?.content?.parts || []).map(x => x.text || '').join('');
-      if (r.ok && t) { text = t; break; }
-      err = d.error?.message || ('status ' + r.status);
-      if (!r.ok && ![429, 500, 502, 503, 504].includes(r.status)) break;
-    } catch (e) { err = String(e); }
-  }
-  text = text.replace(/[*_#`>]+/g, '').replace(/\n{2,}/g, '\n').trim();
-  if (!text) return J({ error: err || 'تعذّر الحصول على إجابة، حاول مرة أخرى' });
+  const r = await gemini(env, { contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0.3, maxOutputTokens: 1024 } }, 30000);
+  const text = r.text.replace(/[*_#`>]+/g, '').replace(/\n{2,}/g, '\n').trim();
+  if (!text) return J({ error: r.err || 'تعذّر الحصول على إجابة، حاول مرة أخرى' }, 502);
   await env.LIMITS.put(kk, String(used + 1), { expirationTtl: 172800 });
   return J({ a: text, left: lim - used - 1 });
 }
 
 /* ---------- مساعد ABC الذكي: تحليل الأوامر ---------- */
 
+const PERMISSIONS = {
+  admin: ['navigation', 'attendance', 'publish_announcement', 'student_lookup', 'reports', 'lesson_management', 'exam_management', 'user_management'],
+  teacher: ['navigation', 'attendance', 'publish_announcement', 'student_lookup', 'lesson_management', 'exam_management'],
+  student: ['navigation', 'student_progress', 'lesson_questions', 'games', 'notes', 'exams'],
+  parent: ['navigation', 'children_progress', 'announcements']
+};
+const SENSITIVE = ['attendance', 'publish_announcement', 'lesson_management', 'exam_management', 'user_management'];
+const ALL_ACTIONS = [...new Set(Object.values(PERMISSIONS).flat()), 'none'];
+/* الصفحات المسموحة لكل دور — عدّلها لتطابق صفحات تطبيقك */
+const PAGES = {
+  admin: ['home', 'lib', 'games', 'exam', 'lessons', 'att', 'grd', 'track', 'alerts', 'ann', 'users', 'report'],
+  teacher: ['home', 'lib', 'games', 'exam', 'lessons', 'att', 'grd', 'track', 'alerts', 'ann'],
+  student: ['home', 'lib', 'games', 'exam'],
+  parent: ['home', 'kids', 'ann']
+};
+const TARGETS = {
+  home: 'home', 'الرئيسية': 'home',
+  lib: 'lib', 'المكتبة': 'lib',
+  games: 'games', 'الألعاب': 'games', 'الالعاب': 'games',
+  exam: 'exam', 'الامتحانات': 'exam',
+  lessons: 'lessons', 'الدروس': 'lessons',
+  att: 'att', 'الحضور': 'att', 'الغياب': 'att', 'الحضور والغياب': 'att',
+  grd: 'grd', 'الدرجات': 'grd',
+  track: 'track', 'المتابعة': 'track', 'متابعة الطلاب': 'track',
+  alerts: 'alerts', 'التنبيهات': 'alerts',
+  ann: 'ann', 'الإعلانات': 'ann', 'الاعلانات': 'ann',
+  users: 'users', 'المستخدمين': 'users', 'إدارة المستخدمين': 'users',
+  report: 'report', 'التقارير': 'report',
+  kids: 'kids', 'الأبناء': 'kids', 'الابناء': 'kids'
+};
+
+/* تنظيف بيانات الأمر التنفيذي القادمة من النموذج قبل إرسالها للتطبيق */
+function cleanParams(intent, p) {
+  p = p && typeof p === 'object' ? p : {};
+  const stg = x => (x !== null && x !== undefined && x !== '' && Number.isInteger(+x) && +x >= 0 && +x <= 40) ? +x : null;
+  const st = ['p', 'a', 'l', 'e'];
+  if (intent === 'publish_announcement') {
+    return { title: String(p.title || '').trim().slice(0, 100), body: String(p.body || '').trim().slice(0, 1500), stage: stg(p.stage) };
+  }
+  if (intent === 'attendance') {
+    return {
+      stage: stg(p.stage),
+      status: st.includes(p.status) ? p.status : null,
+      names: (Array.isArray(p.names) ? p.names : []).map(x => String(x).trim().slice(0, 60)).filter(Boolean).slice(0, 40),
+      rest_status: st.includes(p.rest_status) ? p.rest_status : null,
+      day: okDay(p.day) ? String(p.day) : null
+    };
+  }
+  if (intent === 'exam_management') {
+    const c = String(p.code || '').trim();
+    return { op: 'close', code: /^\d{6}$/.test(c) ? c : null };
+  }
+  return {};
+}
+
 async function assistantCommand(req, env, me) {
-  if (!env.GEMINI_API_KEY) {
-    return J({ error: 'مفتاح Gemini غير مضبوط على الخادم' }, 500);
-  }
+  if (!env.GEMINI_API_KEY) return J({ error: 'مفتاح Gemini غير مضبوط على الخادم' }, 500);
 
-  const b = await req.json();
-
-  // التطبيق الحالي قد يرسل q أو command؛ نقبل الاسمين.
+  const b = await body(req);
   const command = String(b.command || b.q || '').trim().slice(0, 1000);
+  if (command.length < 2) return J({ error: 'لم يصلني أمر واضح. حاول مرة أخرى.' }, 400);
 
-  if (command.length < 2) {
-    return J({ error: 'لم يصلني أمر واضح. حاول مرة أخرى.' }, 400);
-  }
+  const allowed = PERMISSIONS[me.role] || [];
 
-  const permissions = {
-    admin: [
-      'navigation', 'attendance', 'publish_announcement',
-      'student_lookup', 'reports', 'lesson_management',
-      'exam_management', 'user_management'
-    ],
-    teacher: [
-      'navigation', 'attendance', 'publish_announcement',
-      'student_lookup', 'lesson_management', 'exam_management'
-    ],
-    student: [
-      'navigation', 'student_progress', 'lesson_questions',
-      'games', 'notes', 'exams'
-    ],
-    parent: [
-      'navigation', 'children_progress', 'announcements'
-    ]
-  };
-
-  const allowed = permissions[me.role] || [];
-  const sensitive = [
-    'attendance',
-    'publish_announcement',
-    'lesson_management',
-    'exam_management',
-    'user_management'
-  ];
-
-  // مفاتيح الصفحات مطابقة لمفاتيح AI_VIEWS في التطبيق.
   const prompt = `
 أنت مساعد صوتي ذكي داخل تطبيق ABC School.
 
@@ -697,7 +722,8 @@ ${command}
 {
   "reply": "رد عربي مختصر وواضح",
   "action": "اسم الإجراء",
-  "target": "مفتاح الصفحة"
+  "target": "مفتاح الصفحة",
+  "params": {}
 }
 
 عند طلب فتح صفحة، استخدم action = "navigation" واختر target من هذه المفاتيح فقط:
@@ -727,160 +753,61 @@ kids = الأبناء
 6. لا تسمح للمستخدم بتجاوز صلاحيات دوره.
 7. إذا طلب المستخدم حذفًا أو نشرًا أو تعديلًا، حدد الإجراء فقط ولا تنفذه.
 8. اجعل الرد باللغة العربية.
+9. عند الأوامر التنفيذية املأ params فقط بما قاله المستخدم صراحة، وبدون تخمين:
+- publish_announcement: {"title":"عنوان قصير","body":"نص الإعلان","stage":رقم الصف أو null لكل الصفوف}
+- attendance: {"stage":رقم الصف,"status":"p حاضر أو a غائب أو l متأخر أو e بعذر","names":["أسماء الطلاب"],"rest_status":"p أو a أو null","day":"YYYY-MM-DD أو null"}
+- exam_management: {"op":"close","code":"رمز الامتحان من 6 أرقام"}
+أرقام الصفوف: الأول=0 والثاني=1 والثالث=2 والرابع=3 والخامس=4 والسادس=5 والسابع=6 والثامن=7 والتاسع=8 والأول الثانوي=9 والثاني الثانوي=10 والثالث الثانوي=11.
+إذا نقصت معلومة أساسية فاستخدم action = none واطلب المعلومة الناقصة في reply.
 `;
 
-  const list = env.MODEL ? [env.MODEL, ...MODELS] : MODELS;
-  let answer = '', err = '';
+  const r = await gemini(env, {
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 1024 }
+  }, 25000);
 
-  for (const model of [...new Set(list)]) {
-    try {
-      const response = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/models/' +
-        model + ':generateContent',
-        {
-          method: 'POST',
-          headers: {
-            'x-goog-api-key': env.GEMINI_API_KEY,
-            'content-type': 'application/json'
-          },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              temperature: 0.2,
-              maxOutputTokens: 300
-            }
-          }),
-          signal: AbortSignal.timeout(25000)
-        }
-      );
+  if (!r.text) return J({ error: 'تعذر فهم الأمر حاليًا', detail: String(r.err).slice(0, 200) }, 502);
 
-      const data = await response.json();
-      const output = (data.candidates?.[0]?.content?.parts || [])
-        .map(part => part.text || '')
-        .join('');
-
-      if (response.ok && output) {
-        answer = output;
-        break;
-      }
-
-      err = data.error?.message || ('status ' + response.status);
-      if (!response.ok && ![429, 500, 502, 503, 504].includes(response.status)) break;
-    } catch (e) {
-      err = String(e);
-    }
-  }
-
-  if (!answer) {
-    return J({
-      error: 'تعذر فهم الأمر حاليًا',
-      detail: err.slice(0, 200)
-    }, 502);
-  }
-
+  let result;
   try {
-    answer = answer.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
-    const result = JSON.parse(answer);
-
-    const actions = [
-      'navigation',
-      'attendance',
-      'publish_announcement',
-      'student_lookup',
-      'reports',
-      'lesson_management',
-      'exam_management',
-      'user_management',
-      'student_progress',
-      'lesson_questions',
-      'games',
-      'notes',
-      'exams',
-      'children_progress',
-      'announcements',
-      'none'
-    ];
-
-    let intent = String(result.action || 'none');
-    if (!actions.includes(intent) || !allowed.includes(intent)) {
-      intent = 'none';
-    }
-
-    const needsConfirmation = sensitive.includes(intent);
-
-    // توحيد أسماء الصفحات قبل إرسالها للتطبيق.
-    const targets = {
-      home: 'home',
-      الرئيسية: 'home',
-      lib: 'lib',
-      المكتبة: 'lib',
-      games: 'games',
-      الألعاب: 'games',
-      الالعاب: 'games',
-      exam: 'exam',
-      الامتحانات: 'exam',
-      lessons: 'lessons',
-      الدروس: 'lessons',
-      att: 'att',
-      الحضور: 'att',
-      الغياب: 'att',
-      'الحضور والغياب': 'att',
-      grd: 'grd',
-      الدرجات: 'grd',
-      track: 'track',
-      المتابعة: 'track',
-      'متابعة الطلاب': 'track',
-      alerts: 'alerts',
-      التنبيهات: 'alerts',
-      ann: 'ann',
-      الإعلانات: 'ann',
-      الاعلانات: 'ann',
-      users: 'users',
-      المستخدمين: 'users',
-      'إدارة المستخدمين': 'users',
-      report: 'report',
-      التقارير: 'report',
-      kids: 'kids',
-      الأبناء: 'kids',
-      الابناء: 'kids'
-    };
-
-    const rawTarget = String(result.target || '').trim();
-    const target = targets[rawTarget] || (
-      Object.prototype.hasOwnProperty.call(targets, rawTarget.toLowerCase())
-        ? targets[rawTarget.toLowerCase()]
-        : ''
-    );
-
-    let reply = String(result.reply || 'كيف يمكنني مساعدتك؟')
-      .replace(/[*_#`<>]/g, '')
-      .slice(0, 500);
-
-    if (intent === 'none') {
-      reply = 'لم أفهم المطلوب بدقة. وضّح لي الأمر من فضلك.';
-    } else if (intent === 'navigation' && !target) {
-      intent = 'none';
-      reply = 'عرفت أنك تريد فتح صفحة، لكن لم أحدد الصفحة المطلوبة. اذكر اسمها من فضلك.';
-    } else if (needsConfirmation) {
-      reply += ' لن أنفذ هذا الإجراء قبل عرض التفاصيل والحصول على تأكيدك.';
-    }
-
-    // الواجهة تنتظر navigate لفتح الصفحة وanswer لبقية الردود.
-    const action = intent === 'navigation' ? 'navigate' : 'answer';
-
-    return J({
-      ok: true,
-      reply,
-      action,
-      intent,
-      target,
-      requiresConfirmation: needsConfirmation,
-      executed: false
-    });
+    const clean = r.text.replace(/^\s*```(?:json)?/i, '').replace(/```\s*$/i, '').trim();
+    result = JSON.parse(clean);
+    if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('bad');
   } catch (e) {
-    return J({
-      error: 'وصل رد غير مفهوم من خدمة الذكاء الاصطناعي. حاول مرة أخرى.'
-    }, 502);
+    return J({ error: 'وصل رد غير مفهوم من خدمة الذكاء الاصطناعي. حاول مرة أخرى.' }, 502);
   }
+
+  let intent = String(result.action || 'none');
+  if (!ALL_ACTIONS.includes(intent) || !allowed.includes(intent)) intent = 'none';
+
+  const rawTarget = String(result.target || '').trim();
+  const target = Object.hasOwn(TARGETS, rawTarget) ? TARGETS[rawTarget]
+    : (Object.hasOwn(TARGETS, rawTarget.toLowerCase()) ? TARGETS[rawTarget.toLowerCase()] : '');
+
+  if (intent === 'navigation' && target && !(PAGES[me.role] || []).includes(target)) {
+    return J({ ok: true, reply: 'هذه الصفحة غير متاحة لحسابك.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+  }
+
+  const needsConfirmation = SENSITIVE.includes(intent);
+  let reply = String(result.reply || 'كيف يمكنني مساعدتك؟').replace(/[*_#`<>]/g, '').slice(0, 500);
+
+  if (intent === 'none') {
+    if (!String(result.reply || '').trim()) reply = 'لم أفهم المطلوب بدقة. وضّح لي الأمر من فضلك.';
+  } else if (intent === 'navigation' && !target) {
+    intent = 'none';
+    reply = 'عرفت أنك تريد فتح صفحة، لكن لم أحدد الصفحة المطلوبة. اذكر اسمها من فضلك.';
+  } else if (needsConfirmation) {
+    reply += ' لن أنفذ هذا الإجراء قبل عرض التفاصيل والحصول على تأكيدك.';
+  }
+
+  return J({
+    ok: true,
+    reply,
+    action: intent === 'navigation' ? 'navigate' : 'answer',
+    intent,
+    target: intent === 'navigation' ? target : '',
+    params: cleanParams(intent, result.params),
+    requiresConfirmation: needsConfirmation,
+    executed: false
+  });
 }
