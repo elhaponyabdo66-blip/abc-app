@@ -157,6 +157,9 @@ smartVoiceCommand = async function (command) {
     return;
   }
 
+  /* استعلام الحضور: الخادم نفّذه وأرجع النتيجة، نقرؤها فقط */
+  if (d.intent === 'attendance_query') { say(reply || 'لا توجد نتيجة.'); return; }
+
   if (d.requiresConfirmation) {
     const prep = PREP[d.intent];
     if (prep) await runConfirmed(prep, d.params || {});
