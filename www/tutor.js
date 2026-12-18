@@ -123,16 +123,6 @@ render=function(){
  }
 
  _render4();
-
- if(ME&&!ME.must_change&&V===''&&hasSTT()){
-  const a=$('#app');
-
-  if(a&&typeof a.innerHTML==='string'){
-   if(!a.querySelector('[data-act="vcmd"]')){
-    a.innerHTML+='<button class="btn b2" data-act="vcmd" style="margin-top:14px">🎤 أمر صوتي: قل ما تريد</button>';
-   }
-  }
- }
 };
 
 /* ---------- زر المساعد في المذكرة وقائمة الألعاب ---------- */
@@ -326,11 +316,6 @@ const VCMDS={
 
 /* ---------- ربط الأوامر الصوتية بالذكاء الاصطناعي ---------- */
 
-/*
-  هذه الخريطة تربط أسماء الصفحات التي يرجعها الخادم
-  بأسماء الصفحات المستخدمة داخل التطبيق.
-*/
-
 const AI_VIEWS={
  home:'',
  lib:'lib',
@@ -368,12 +353,6 @@ function localVoiceCommand(command){
  return true;
 }
 
-/*
-  يرسل الكلام إلى الخادم ليفهم المقصود.
-  الخادم يعيد اقتراح إجراء فقط.
-  لا يتم تنفيذ أي تعديل أو حذف من هذه الدالة.
-*/
-
 async function smartVoiceCommand(command){
  command=String(command||'').trim();
 
@@ -396,11 +375,6 @@ async function smartVoiceCommand(command){
 
   const d=r.d;
   const reply=String(d.reply||'').trim();
-
-  /*
-    الإجراءات الحساسة لا تنفذ في هذا الإصدار.
-    نكتفي بإبلاغ المستخدم بأن الأمر يحتاج إلى تأكيد.
-  */
 
   if(d.requiresConfirmation){
    say(
@@ -453,6 +427,8 @@ async function smartVoiceCommand(command){
  }
 }
 
+/* ---------- الأوامر الصوتية ---------- */
+
 async function voiceCmd(){
  const t=await listen('ar-SA');
 
@@ -480,8 +456,7 @@ const ACT5={
   if(TU&&TU.hist[+x.dataset.i])
    say(TU.hist[+x.dataset.i].a);
  },
- tstop:stopSay,
- vcmd:voiceCmd
+ tstop:stopSay
 };
 
 document.addEventListener('click',e=>{
@@ -555,7 +530,6 @@ async function handleHeyABCWake(){
 
  heyABCCommandRunning=true;
 
- // تحرير الميكروفون من خدمة الاستيقاظ قبل التعرف على الأمر.
  await deactivateHeyABC();
 
  try{
@@ -565,7 +539,6 @@ async function handleHeyABCWake(){
 
   if(command){
    if(TU){
-    // داخل المساعد التعليمي يبقى السؤال مرتبطًا بمحتوى الدرس.
     const field=$('#tqx');
 
     if(field)
@@ -574,7 +547,6 @@ async function handleHeyABCWake(){
     await sendQ(command);
 
    }else{
-    // خارج المساعد التعليمي نستخدم فهم الأوامر الذكي.
     await smartVoiceCommand(command);
    }
   }
@@ -585,7 +557,6 @@ async function handleHeyABCWake(){
  }finally{
   heyABCCommandRunning=false;
 
-  // إعادة تشغيل الاستماع بعد انتهاء الأمر.
   if(ME&&!ME.must_change){
    setTimeout(()=>{
     activateHeyABC();
@@ -599,7 +570,8 @@ window.addEventListener(
  handleHeyABCWake
 );
 
-// تشغيل خدمة التنبيه بعد ظهور واجهة المستخدم وتسجيل الدخول.
+/* ---------- تشغيل Hey ABC مع تحديث الواجهة ---------- */
+
 const previousHeyRender=render;
 
 render=function(){
