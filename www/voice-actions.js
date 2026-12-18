@@ -157,15 +157,40 @@ async function runConfirmed(prep, params) {
 
 /* ---------- استبدال smartVoiceCommand بنسخة تنفّذ ---------- */
 
+/* فتح الصفحات محليًا وبسرعة دون الخادم */
+const _NAVW = {
+  home: ['الرئيسية'], lib: ['المكتبة'], games: ['الألعاب'], exam: ['الامتحانات', 'الامتحان'],
+  lessons: ['الدروس', 'التحضير'], att: ['الحضور', 'الغياب'], grd: ['الدرجات'],
+  track: ['المتابعة', 'متابعة الطلاب'], alerts: ['التنبيهات'], ann: ['الإعلانات', 'الاعلانات'],
+  users: ['المستخدمين', 'إدارة المستخدمين'], report: ['التقارير'], kids: ['الأبناء']
+};
+function quickNav(cmd) {
+  const t = _nrm(cmd);
+  if (!/^(افتح|اذهب|روح|خذني|وريني|ورني|اعرض)/.test(t)) return false;
+  for (const k in _NAVW) {
+    if (_NAVW[k].some(w => t.includes(_nrm(w))) && Object.prototype.hasOwnProperty.call(AI_VIEWS, k)) {
+      V = AI_VIEWS[k];
+      render();
+      window.scrollTo(0, 0);
+      say('تم فتح الصفحة.');
+      return true;
+    }
+  }
+  return false;
+}
+
 smartVoiceCommand = async function (command) {
   command = String(command || '').trim();
   if (command.length < 2) { say('لم أسمع أمرًا واضحًا. حاول مرة أخرى.'); return; }
+  if (quickNav(command)) return;
 
   let r = null;
   try { r = await req('/assistant/command', { q: command }, 60000); } catch (e) { console.error(e); }
 
   if (!r || !r.ok || !r.d) {
-    if (!localVoiceCommand(command)) say('لم أتمكن من فهم الأمر. حاول صياغته بطريقة أخرى.');
+    if (localVoiceCommand(command)) return;
+    const why = (r && r.d && r.d.error) ? r.d.error : (r ? 'رفض الخادم الطلب (' + (r.s || r.status || '') + ')' : 'تعذر الاتصال بالخادم');
+    say('تعذر تنفيذ الأمر: ' + why);
     return;
   }
 
