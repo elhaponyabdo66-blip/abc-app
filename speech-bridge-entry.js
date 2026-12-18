@@ -1,11 +1,23 @@
-
 import { SpeechRecognition } from '@capacitor-community/speech-recognition';
+import { TextToSpeech } from '@capacitor-community/text-to-speech';
 import { registerPlugin } from '@capacitor/core';
 
 const HeyAbc = registerPlugin('HeyAbc');
 
 window.ABCSpeechRecognition = SpeechRecognition;
+window.ABCTextToSpeech = TextToSpeech;
 window.ABCHeyAbc = HeyAbc;
+
+// نجعل النطق ظاهرًا لباقي ملفات التطبيق (tutor.js تقرأه من Capacitor.Plugins).
+try {
+    window.Capacitor = window.Capacitor || {};
+    window.Capacitor.Plugins = window.Capacitor.Plugins || {};
+    if (!window.Capacitor.Plugins.TextToSpeech) {
+        window.Capacitor.Plugins.TextToSpeech = TextToSpeech;
+    }
+} catch (error) {
+    console.error('TextToSpeech bridge error:', error);
+}
 
 // استقبال إشارة الاستيقاظ من خدمة أندرويد.
 HeyAbc.addListener('wakeWordDetected', () => {
