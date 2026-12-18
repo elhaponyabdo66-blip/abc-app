@@ -8,9 +8,30 @@
   let button = null;
   let busy = false;
 
+  // قراءة المستخدم الحالي من نظام تسجيل الدخول
+  function getCurrentUser() {
+    try {
+      if (typeof ME !== 'undefined' && ME) {
+        return ME;
+      }
+
+      if (window.ME) {
+        return window.ME;
+      }
+
+      return null;
+    } catch (error) {
+      console.error('ABC user check error:', error);
+      return window.ME || null;
+    }
+  }
+
+  // إنشاء الزر
   function createButton() {
-    if (document.getElementById('abc-voice-fab')) {
-      button = document.getElementById('abc-voice-fab');
+    const existing = document.getElementById('abc-voice-fab');
+
+    if (existing) {
+      button = existing;
       return;
     }
 
@@ -18,7 +39,11 @@
     button.id = 'abc-voice-fab';
     button.type = 'button';
     button.textContent = '🎤';
-    button.setAttribute('aria-label', 'تشغيل المساعد الصوتي');
+
+    button.setAttribute(
+      'aria-label',
+      'تشغيل المساعد الصوتي'
+    );
 
     button.style.cssText = [
       'position:fixed',
@@ -37,9 +62,11 @@
     ].join(';');
 
     button.addEventListener('click', startVoiceCommand);
+
     document.body.appendChild(button);
   }
 
+  // تحديث شكل الزر
   function paint(state) {
     if (!button) return;
 
@@ -54,23 +81,29 @@
     }
   }
 
+  // تشغيل الأمر الصوتي
   async function startVoiceCommand() {
     if (busy) return;
 
-    if (!window.ME) {
+    const user = getCurrentUser();
+
+    // التحقق من تسجيل الدخول
+    if (!user) {
       if (typeof toast === 'function') {
         toast('سجّل الدخول أولًا');
       }
       return;
     }
 
-    if (window.ME.must_change) {
+    // التحقق من تغيير كلمة المرور
+    if (user.must_change) {
       if (typeof toast === 'function') {
         toast('غيّر كلمة المرور أولًا');
       }
       return;
     }
 
+    // التأكد من جاهزية وظائف الصوت
     if (
       typeof listen !== 'function' ||
       typeof smartVoiceCommand !== 'function'
@@ -85,31 +118,56 @@
     paint('busy');
 
     try {
-      if (typeof say === 'function') {
-        say('تفضل، أنا أستمع.');
+      // إيقاف Hey ABC مؤقتًا أثناء الأمر اليدوي
+      if (typeof deactivateHeyABC === 'function') {
+        await deactivateHeyABC();
       }
 
+      // تنبيه المستخدم
+      if (typeof say === 'function') {
+        await say('تفضل، أنا أستمع.');
+      }
+
+      // الاستماع إلى الأمر
       const command = await listen('ar-SA');
 
       if (command && command.trim().length >= 2) {
         await smartVoiceCommand(command.trim());
-      } else if (typeof say === 'function') {
-        say('لم أسمع أمرًا واضحًا. حاول مرة أخرى.');
+      } else {
+        if (typeof say === 'function') {
+          await say('لم أسمع أمرًا واضحًا. حاول مرة أخرى.');
+        }
       }
 
     } catch (error) {
       console.error('ABC floating voice error:', error);
 
       if (typeof say === 'function') {
-        say('حدث خطأ أثناء الاستماع.');
+        await say('حدث خطأ أثناء الاستماع.');
       }
 
     } finally {
       busy = false;
       paint('idle');
+
+      // إعادة تشغيل Hey ABC بعد انتهاء الأمر
+      const currentUser = getCurrentUser();
+
+      if (
+        currentUser &&
+        !currentUser.must_change &&
+        typeof activateHeyABC === 'function'
+      ) {
+        try {
+          await activateHeyABC();
+        } catch (error) {
+          console.error('ABC wake restart error:', error);
+        }
+      }
     }
   }
 
+  // تهيئة الزر
   function init() {
     createButton();
   }
@@ -120,6 +178,7 @@
     init();
   }
 
+  // إتاحة التشغيل لبقية ملفات التطبيق
   window.ABCVoiceButton = {
     start: startVoiceCommand
   };
