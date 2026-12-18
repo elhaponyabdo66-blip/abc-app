@@ -103,11 +103,38 @@ async function prepExam(p) {
   };
 }
 
+/* تسجيل درجة طالب بالصوت: مثال «سجّل لأحمد علي 18 من 20 في اختبار الشهر» */
+async function prepGrade(p) {
+  if (!p.name) return { err: 'لم أسمع اسم الطالب.' };
+  if (p.score == null || p.max == null) return { err: 'قل الدرجة والدرجة العظمى، مثلًا: ثمانية عشر من عشرين.' };
+  if (p.score < 0 || p.score > p.max) return { err: 'الدرجة يجب أن تكون بين صفر والدرجة العظمى.' };
+  const title = p.title || 'تقييم';
+  const g = await req('/roster' + (p.stage != null ? '?stage=' + p.stage : ''), null, 30000);
+  if (!g || !g.ok || !g.d || !Array.isArray(g.d.students)) return { err: 'تعذّر جلب قائمة الطلاب.' };
+  const q = _nrm(p.name);
+  let hits = g.d.students.filter(s => _nrm(s.name) === q);
+  if (!hits.length) hits = g.d.students.filter(s => _nrm(s.name).includes(q));
+  if (!hits.length) return { err: 'لم أجد طالبًا بهذا الاسم.' };
+  if (hits.length > 1) return { err: 'وجدت أكثر من طالب بهذا الاسم. قل الاسم كاملًا أو اذكر الصف.' };
+  const s = hits[0];
+  return {
+    summary: 'سأسجّل للطالب ' + s.name + ' درجة ' + p.score + ' من ' + p.max + ' في ' + title + '.',
+    run: async () => {
+      const r = await req('/grade', { student: s.id, title, score: p.score, max: p.max }, 30000);
+      return r && r.ok ? 'تم حفظ الدرجة.' : ((r && r.d && r.d.error) || 'تعذّر حفظ الدرجة.');
+    }
+  };
+}
+
 const PREP = {
   publish_announcement: prepAnnouncement,
   attendance: prepAttendance,
-  exam_management: prepExam
+  exam_management: prepExam,
+  grade_entry: prepGrade
 };
+
+/* أوامر تفتح صفحتها فقط ليكمل المستخدم منها */
+const SOFT_NAV = { lesson_management: 'lessons', user_management: 'users' };
 
 /* اقرأ الملخص، انتظر نعم أو لا، ثم نفّذ */
 async function runConfirmed(prep, params) {
@@ -157,13 +184,27 @@ smartVoiceCommand = async function (command) {
     return;
   }
 
-  /* استعلام الحضور: الخادم نفّذه وأرجع النتيجة، نقرؤها فقط */
-  if (d.intent === 'attendance_query') { say(reply || 'لا توجد نتيجة.'); return; }
+  /* استعلامات يقرؤها الخادم من القاعدة (حضور، درجات طالب، أبناء): نقرأ النتيجة فقط */
+  if (d.executed && d.action === 'answer') { say(reply || 'لا توجد نتيجة.'); return; }
+
+  /* أوامر تفتح صفحتها فقط */
+  const soft = SOFT_NAV[d.intent];
+  if (soft) {
+    if (Object.prototype.hasOwnProperty.call(AI_VIEWS, soft)) {
+      V = AI_VIEWS[soft];
+      render();
+      window.scrollTo(0, 0);
+      say('فتحت الصفحة لتكمل منها.');
+    } else {
+      say('فهمت طلبك، لكن الصفحة المطلوبة غير متاحة.');
+    }
+    return;
+  }
 
   if (d.requiresConfirmation) {
     const prep = PREP[d.intent];
     if (prep) await runConfirmed(prep, d.params || {});
-    else say('هذا الأمر لم يُربط بالتنفيذ الصوتي بعد. يمكنني فتح صفحته إن أحببت.');
+    else say('هذا الأمر لم يُربط بالتنفيذ الصوتي بعد.');
     return;
   }
 
