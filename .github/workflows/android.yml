@@ -1,3 +1,4 @@
+
 name: Build APK
 
 on:
@@ -40,6 +41,9 @@ jobs:
 
       - name: Configure Hey ABC Android service
         run: bash scripts/patch-android-wakeword-service.sh
+
+      - name: Configure text-to-speech
+        run: bash scripts/patch-android-tts.sh
 
       - name: Sync Capacitor
         run: npx cap sync android
