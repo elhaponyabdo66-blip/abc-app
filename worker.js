@@ -93,21 +93,220 @@ async function gemini(env, payload, timeout) {
   return { text, err };
 }
 
+/* ---------- Firebase Cloud Messaging ---------- */
+
+function pemToArrayBuffer(pem) {
+  const base64 = String(pem)
+    .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+    .replace(/-----END PRIVATE KEY-----/g, '')
+    .replace(/\s/g, '');
+
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+
+  return bytes.buffer;
+}
+
+async function getFcmAccessToken(env) {
+  let service;
+
+  try {
+    service = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON);
+  } catch {
+    throw new Error('Invalid Firebase service account JSON');
+  }
+
+  if (
+    service.type !== 'service_account' ||
+    !service.project_id ||
+    !service.client_email ||
+    !service.private_key
+  ) {
+    throw new Error('Incomplete Firebase service account');
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const endpoint = 'https://oauth2.googleapis.com/token';
+
+  const header = { alg: 'RS256', typ: 'JWT' };
+  const claims = {
+    iss: service.client_email,
+    scope: 'https://www.googleapis.com/auth/firebase.messaging',
+    aud: endpoint,
+    iat: now,
+    exp: now + 3600
+  };
+
+  const unsigned =
+    b64u(enc.encode(JSON.stringify(header))) + '.' +
+    b64u(enc.encode(JSON.stringify(claims)));
+
+  const privateKey = await crypto.subtle.importKey(
+    'pkcs8',
+    pemToArrayBuffer(service.private_key),
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const signature = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    privateKey,
+    enc.encode(unsigned)
+  );
+
+  const assertion = unsigned + '.' + b64u(signature);
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion
+    })
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok || !data.access_token) {
+    throw new Error('Firebase OAuth authentication failed');
+  }
+
+  return {
+    accessToken: data.access_token,
+    projectId: service.project_id
+  };
+}
+
+function isUnregisteredFcmToken(result) {
+  const details = result?.error?.details || [];
+  return details.some(x => x.errorCode === 'UNREGISTERED');
+}
+
+async function sendPushToUser(env, userId, title, message, extraData = {}) {
+  const rows = await env.DB.prepare(
+    'SELECT token FROM push_tokens WHERE user_id=?'
+  ).bind(userId).all();
+
+  const devices = rows.results || [];
+  const result = { devices: devices.length, sent: 0, failed: 0 };
+
+  if (!devices.length) return result;
+
+  const auth = await getFcmAccessToken(env);
+  const endpoint =
+    'https://fcm.googleapis.com/v1/projects/' +
+    encodeURIComponent(auth.projectId) +
+    '/messages:send';
+
+  const data = {};
+
+  for (const [key, value] of Object.entries(extraData || {})) {
+    if (/^[a-zA-Z0-9_-]{1,40}$/.test(key)) {
+      data[key] = String(value).slice(0, 500);
+    }
+  }
+
+  for (const device of devices) {
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer ' + auth.accessToken,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          message: {
+            token: device.token,
+            notification: {
+              title: String(title).slice(0, 100),
+              body: String(message).slice(0, 500)
+            },
+            data,
+            android: { priority: 'HIGH' }
+          }
+        })
+      });
+
+      const responseData = await response.json().catch(() => ({}));
+
+      if (response.ok) {
+        result.sent++;
+      } else {
+        result.failed++;
+
+        if (isUnregisteredFcmToken(responseData)) {
+          await env.DB.prepare(
+            'DELETE FROM push_tokens WHERE token=?'
+          ).bind(device.token).run();
+        }
+      }
+    } catch {
+      result.failed++;
+    }
+  }
+
+  return result;
+}
+
+/* ---------- التطبيق والمسارات ---------- */
+
 export default {
   async fetch(req, env) {
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     const u = new URL(req.url), p = u.pathname, post = req.method === 'POST';
     if (p === '/' && !post) return new Response('ok', { headers: CORS });
     if (!env.DB || !env.SESSION_SECRET || !env.LIMITS) return J({ error: 'إعداد الخادم ناقص (DB أو SESSION_SECRET أو LIMITS)' }, 500);
+
     try {
       if (p === '/auth/setup' && post) return await setup(req, env);
       if (p === '/auth/login' && post) return await login(req, env);
+
       const me = await who(req, env);
       if (!me) return J({ error: 'انتهت الجلسة، سجّل الدخول من جديد', auth: 1 }, 401);
 
       /* ---------- إشعارات الهاتف ---------- */
       if (p === '/push/register' && post) return await registerPush(req, env, me);
       if (p === '/push/unregister' && post) return await unregisterPush(req, env, me);
+
+      if (p === '/push/test' && post) {
+        if (me.role !== 'admin') {
+          return J({ error: 'اختبار الإشعارات متاح للمدير فقط' }, 403);
+        }
+
+        if (!env.FCM_SERVICE_ACCOUNT_JSON) {
+          return J({ error: 'إعداد Firebase غير مكتمل على الخادم' }, 500);
+        }
+
+        try {
+          const result = await sendPushToUser(
+            env,
+            me.id,
+            'ABC School',
+            'تم اختبار نظام الإشعارات بنجاح.',
+            { type: 'test' }
+          );
+
+          return J({
+            ok: result.sent > 0,
+            sent: result.sent,
+            failed: result.failed,
+            devices: result.devices,
+            message: result.sent > 0
+              ? 'تم إرسال طلب الإشعار إلى Firebase.'
+              : 'لم يتم إرسال الإشعار. تحقق من تسجيل جهازك.'
+          });
+        } catch (e) {
+          console.error('FCM test failed');
+          return J({
+            error: 'تعذّر إرسال اختبار Firebase. تحقق من إعدادات الخدمة.'
+          }, 502);
+        }
+      }
 
       if (p === '/me') return J({ user: pub(me) });
       if (p === '/auth/change' && post) return await change(req, env, me);
@@ -120,7 +319,10 @@ export default {
       if (p === '/assistant/command' && post) return await assistantCommand(req, env, me);
       if (p.startsWith('/exam/')) return await exam(req, env, u, p, me);
       return J({ error: 'مسار غير معروف' }, 404);
-    } catch (e) { console.error(e); return J({ error: 'خطأ في الخادم' }, 500); }
+    } catch (e) {
+      console.error(e);
+      return J({ error: 'خطأ في الخادم' }, 500);
+    }
   }
 };
 
