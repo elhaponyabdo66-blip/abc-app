@@ -1,4 +1,3 @@
-
 const MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
 const LIMIT = 4;
 const ITER = 5000;
@@ -326,10 +325,10 @@ export default {
   }
 };
 
-/* تسجيل رمز إشعار الهاتف للحساب الحالي */
+/* تسجيل رمز إشعار الهاتف لجميع الحسابات المسجلة */
 async function registerPush(req, env, me) {
-  if (me.role !== 'teacher' && me.role !== 'admin') {
-    return J({ error: 'تسجيل إشعارات المدرسين والإدارة فقط' }, 403);
+  if (!ROLES.includes(me.role)) {
+    return J({ error: 'نوع الحساب غير مسموح' }, 403);
   }
 
   const b = await body(req);
@@ -350,15 +349,14 @@ async function registerPush(req, env, me) {
       updated_at = excluded.updated_at
   `).bind(me.id, token, now, now).run();
 
-  return J({ ok: true, message: 'تم تسجيل جهاز الإشعارات بنجاح' });
+  return J({
+    ok: true,
+    message: 'تم تسجيل جهاز الإشعارات بنجاح'
+  });
 }
 
-/* إلغاء تسجيل رمز إشعار من حساب المستخدم الحالي فقط */
+/* إلغاء تسجيل جهاز المستخدم الحالي */
 async function unregisterPush(req, env, me) {
-  if (me.role !== 'teacher' && me.role !== 'admin') {
-    return J({ error: 'غير مسموح بهذا الإجراء' }, 403);
-  }
-
   const b = await body(req);
   const token = typeof b.token === 'string' ? b.token.trim() : '';
 
@@ -370,7 +368,10 @@ async function unregisterPush(req, env, me) {
     'DELETE FROM push_tokens WHERE user_id=? AND token=?'
   ).bind(me.id, token).run();
 
-  return J({ ok: true, message: 'تم إلغاء تسجيل جهاز الإشعارات' });
+  return J({
+    ok: true,
+    message: 'تم إلغاء تسجيل جهاز الإشعارات'
+  });
 }
 
 async function setup(req, env) {
