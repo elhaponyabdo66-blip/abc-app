@@ -1,3 +1,4 @@
+
 const MODELS = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
 const LIMIT = 4;
 const ITER = 5000;
@@ -103,6 +104,11 @@ export default {
       if (p === '/auth/login' && post) return await login(req, env);
       const me = await who(req, env);
       if (!me) return J({ error: 'انتهت الجلسة، سجّل الدخول من جديد', auth: 1 }, 401);
+
+      /* ---------- إشعارات الهاتف ---------- */
+      if (p === '/push/register' && post) return await registerPush(req, env, me);
+      if (p === '/push/unregister' && post) return await unregisterPush(req, env, me);
+
       if (p === '/me') return J({ user: pub(me) });
       if (p === '/auth/change' && post) return await change(req, env, me);
       if (p.startsWith('/admin/')) { if (me.role !== 'admin') return J({ error: 'للإدارة فقط' }, 403); return await admin(req, env, u, p, me); }
@@ -117,6 +123,53 @@ export default {
     } catch (e) { console.error(e); return J({ error: 'خطأ في الخادم' }, 500); }
   }
 };
+
+/* تسجيل رمز إشعار الهاتف للحساب الحالي */
+async function registerPush(req, env, me) {
+  if (me.role !== 'teacher' && me.role !== 'admin') {
+    return J({ error: 'تسجيل إشعارات المدرسين والإدارة فقط' }, 403);
+  }
+
+  const b = await body(req);
+  const token = typeof b.token === 'string' ? b.token.trim() : '';
+
+  if (!token || token.length > 4096) {
+    return J({ error: 'رمز الإشعار غير صالح' }, 400);
+  }
+
+  const now = Date.now();
+
+  await env.DB.prepare(`
+    INSERT INTO push_tokens (user_id, token, platform, created_at, updated_at)
+    VALUES (?, ?, 'android', ?, ?)
+    ON CONFLICT(token) DO UPDATE SET
+      user_id = excluded.user_id,
+      platform = 'android',
+      updated_at = excluded.updated_at
+  `).bind(me.id, token, now, now).run();
+
+  return J({ ok: true, message: 'تم تسجيل جهاز الإشعارات بنجاح' });
+}
+
+/* إلغاء تسجيل رمز إشعار من حساب المستخدم الحالي فقط */
+async function unregisterPush(req, env, me) {
+  if (me.role !== 'teacher' && me.role !== 'admin') {
+    return J({ error: 'غير مسموح بهذا الإجراء' }, 403);
+  }
+
+  const b = await body(req);
+  const token = typeof b.token === 'string' ? b.token.trim() : '';
+
+  if (!token || token.length > 4096) {
+    return J({ error: 'رمز الإشعار غير صالح' }, 400);
+  }
+
+  await env.DB.prepare(
+    'DELETE FROM push_tokens WHERE user_id=? AND token=?'
+  ).bind(me.id, token).run();
+
+  return J({ ok: true, message: 'تم إلغاء تسجيل جهاز الإشعارات' });
+}
 
 async function setup(req, env) {
   const ip = req.headers.get('cf-connecting-ip') || 'x';
@@ -647,7 +700,6 @@ const PERMISSIONS = {
 };
 const SENSITIVE = ['attendance', 'grade_entry', 'publish_announcement', 'lesson_management', 'exam_management', 'user_management'];
 const ALL_ACTIONS = [...new Set(Object.values(PERMISSIONS).flat()), 'none'];
-/* الصفحات المسموحة لكل دور — عدّلها لتطابق صفحات تطبيقك */
 const PAGES = {
   admin: ['home', 'lib', 'games', 'exam', 'lessons', 'att', 'grd', 'track', 'alerts', 'ann', 'users', 'report'],
   teacher: ['home', 'lib', 'games', 'exam', 'lessons', 'att', 'grd', 'track', 'alerts', 'ann'],
@@ -673,10 +725,8 @@ const TARGETS = {
 const STAGE_NAMES = ['الصف الأول أساسي', 'الصف الثاني أساسي', 'الصف الثالث أساسي', 'الصف الرابع أساسي', 'الصف الخامس أساسي', 'الصف السادس أساسي', 'الصف السابع أساسي', 'الصف الثامن أساسي', 'الصف التاسع أساسي', 'الأول الثانوي', 'الثاني الثانوي', 'الثالث الثانوي'];
 const QWORD = { a: 'المتغيبون', l: 'المتأخرون', e: 'الغائبون بعذر', p: 'الحاضرون' };
 
-/* تطبيع النص العربي للمطابقة */
 const nrm = s => String(s || '').replace(/[\u064B-\u0652\u0640]/g, '').replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').trim().toLowerCase();
 
-/* ملخص طالب للرد الصوتي: حضور + درجات + تنبيهات */
 async function summarize(env, st) {
   const att = (await env.DB.prepare('SELECT day,status FROM attendance WHERE student_id=? ORDER BY day DESC LIMIT 120').bind(st.id).all()).results;
   const gr = (await env.DB.prepare('SELECT title,score,max,day FROM grades WHERE student_id=? ORDER BY day DESC, ts DESC LIMIT 100').bind(st.id).all()).results;
@@ -691,7 +741,6 @@ async function summarize(env, st) {
   return t.trim();
 }
 
-/* استعلام عن طالب: للمعلم والمدير (بالاسم) وللطالب (نفسه) ولولي الأمر (أبناؤه) */
 async function progressQuery(env, me, intent, name) {
   let list;
   if (intent === 'student_progress') list = [me];
@@ -709,7 +758,6 @@ async function progressQuery(env, me, intent, name) {
   return out.join(' ');
 }
 
-/* استعلام الحضور: قراءة فقط من قاعدة البيانات، للمدير والمعلم */
 async function attendanceQuery(env, p) {
   const day = p.day || dayNow(), st = p.status || 'a';
   const when = day === dayNow() ? 'اليوم' : 'بتاريخ ' + day;
@@ -739,7 +787,6 @@ async function attendanceQuery(env, p) {
   return { reply, data: { day, status: st, total: tot.c, groups } };
 }
 
-/* تنظيف بيانات الأمر التنفيذي القادمة من النموذج قبل إرسالها للتطبيق */
 function cleanParams(intent, p) {
   p = p && typeof p === 'object' ? p : {};
   const stg = x => (x !== null && x !== undefined && x !== '' && Number.isInteger(+x) && +x >= 0 && +x <= 40) ? +x : null;
@@ -787,7 +834,6 @@ async function assistantCommand(req, env, me) {
   const command = String(b.command || b.q || '').trim().slice(0, 1000);
   if (command.length < 2) return J({ error: 'لم يصلني أمر واضح. حاول مرة أخرى.' }, 400);
 
-  /* حد يومي للأوامر الصوتية */
   const vk = 'v:' + me.id + ':' + dayNow();
   const vUsed = parseInt((await env.LIMITS.get(vk)) || '0', 10);
   if (vUsed >= 80) return J({ error: 'استهلكت أوامرك الصوتية اليومية. جرّب غدًا.' }, 429);
