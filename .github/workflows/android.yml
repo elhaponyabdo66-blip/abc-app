@@ -33,6 +33,12 @@ jobs:
       - name: Create Android project
         run: npx cap add android
 
+      - name: Add Firebase configuration
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+
       - name: Configure sherpa-onnx
         run: bash scripts/patch-android-wakeword.sh
 
