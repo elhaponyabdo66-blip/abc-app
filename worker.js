@@ -640,12 +640,12 @@ async function ask(req, env, me) {
 /* ---------- مساعد ABC الذكي: تحليل الأوامر ---------- */
 
 const PERMISSIONS = {
-  admin: ['navigation', 'attendance', 'attendance_query', 'publish_announcement', 'student_lookup', 'reports', 'lesson_management', 'exam_management', 'user_management'],
-  teacher: ['navigation', 'attendance', 'attendance_query', 'publish_announcement', 'student_lookup', 'lesson_management', 'exam_management'],
+  admin: ['navigation', 'attendance', 'attendance_query', 'publish_announcement', 'student_lookup', 'grade_entry', 'reports', 'lesson_management', 'exam_management', 'user_management'],
+  teacher: ['navigation', 'attendance', 'attendance_query', 'publish_announcement', 'student_lookup', 'grade_entry', 'lesson_management', 'exam_management'],
   student: ['navigation', 'student_progress', 'lesson_questions', 'games', 'notes', 'exams'],
   parent: ['navigation', 'children_progress', 'announcements']
 };
-const SENSITIVE = ['attendance', 'publish_announcement', 'lesson_management', 'exam_management', 'user_management'];
+const SENSITIVE = ['attendance', 'grade_entry', 'publish_announcement', 'lesson_management', 'exam_management', 'user_management'];
 const ALL_ACTIONS = [...new Set(Object.values(PERMISSIONS).flat()), 'none'];
 /* الصفحات المسموحة لكل دور — عدّلها لتطابق صفحات تطبيقك */
 const PAGES = {
@@ -672,6 +672,42 @@ const TARGETS = {
 
 const STAGE_NAMES = ['الصف الأول أساسي', 'الصف الثاني أساسي', 'الصف الثالث أساسي', 'الصف الرابع أساسي', 'الصف الخامس أساسي', 'الصف السادس أساسي', 'الصف السابع أساسي', 'الصف الثامن أساسي', 'الصف التاسع أساسي', 'الأول الثانوي', 'الثاني الثانوي', 'الثالث الثانوي'];
 const QWORD = { a: 'المتغيبون', l: 'المتأخرون', e: 'الغائبون بعذر', p: 'الحاضرون' };
+
+/* تطبيع النص العربي للمطابقة */
+const nrm = s => String(s || '').replace(/[\u064B-\u0652\u0640]/g, '').replace(/[إأآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').trim().toLowerCase();
+
+/* ملخص طالب للرد الصوتي: حضور + درجات + تنبيهات */
+async function summarize(env, st) {
+  const att = (await env.DB.prepare('SELECT day,status FROM attendance WHERE student_id=? ORDER BY day DESC LIMIT 120').bind(st.id).all()).results;
+  const gr = (await env.DB.prepare('SELECT title,score,max,day FROM grades WHERE student_id=? ORDER BY day DESC, ts DESC LIMIT 100').bind(st.id).all()).results;
+  const a30 = att.filter(x => x.day >= dayAgo(30));
+  const c = s => a30.filter(x => x.status === s).length;
+  const pc = gr.filter(g => g.max > 0).map(g => g.score * 100 / g.max);
+  let t = st.name + ': ';
+  t += a30.length ? 'في آخر 30 يومًا حضر ' + c('p') + ' وغاب ' + c('a') + ' وتأخر ' + c('l') + ' مرات. ' : 'لا يوجد سجل حضور. ';
+  t += pc.length ? 'متوسط آخر الدرجات ' + Math.round(mean(pc.slice(0, 5))) + ' بالمئة، وآخر درجة ' + gr[0].title + ' ' + gr[0].score + ' من ' + gr[0].max + '. ' : 'لا توجد درجات بعد. ';
+  const al = alertsFor(att, gr);
+  if (al.length) t += 'تنبيه: ' + al.map(x => x.t).join('، ') + '.';
+  return t.trim();
+}
+
+/* استعلام عن طالب: للمعلم والمدير (بالاسم) وللطالب (نفسه) ولولي الأمر (أبناؤه) */
+async function progressQuery(env, me, intent, name) {
+  let list;
+  if (intent === 'student_progress') list = [me];
+  else if (intent === 'children_progress') {
+    list = (await env.DB.prepare('SELECT u.id,u.name FROM links l JOIN users u ON u.id=l.student_id WHERE l.parent_id=? AND u.active=1').bind(me.id).all()).results;
+    if (name) list = list.filter(x => nrm(x.name).includes(nrm(name)));
+  } else {
+    if (!name) return 'من هو الطالب؟ اذكر اسمه.';
+    list = (await env.DB.prepare("SELECT id,name FROM users WHERE role='student' AND active=1 AND name LIKE ? LIMIT 5").bind('%' + name + '%').all()).results;
+    if (list.length > 1) return 'وجدت عدة طلاب: ' + list.map(x => x.name).join('، ') + '. اذكر الاسم كاملًا.';
+  }
+  if (!list.length) return 'لم أجد طالبًا بهذا الاسم.';
+  const out = [];
+  for (const s of list.slice(0, 3)) out.push(await summarize(env, s));
+  return out.join(' ');
+}
 
 /* استعلام الحضور: قراءة فقط من قاعدة البيانات، للمدير والمعلم */
 async function attendanceQuery(env, p) {
@@ -723,9 +759,23 @@ function cleanParams(intent, p) {
   if (intent === 'attendance_query') {
     return { stage: stg(p.stage), day: okDay(p.day) ? String(p.day) : null, status: st.includes(p.status) ? p.status : 'a' };
   }
+  if (intent === 'grade_entry') {
+    const num = x => (x === null || x === undefined || x === '' || !isFinite(+x)) ? null : +x;
+    const mx = num(p.max);
+    return {
+      name: String(p.student || p.name || '').trim().slice(0, 60),
+      title: String(p.title || '').trim().slice(0, 60),
+      score: num(p.score),
+      max: mx !== null && mx > 0 && mx <= 1000 ? mx : null,
+      stage: stg(p.stage)
+    };
+  }
   if (intent === 'exam_management') {
     const c = String(p.code || '').trim();
     return { op: 'close', code: /^\d{6}$/.test(c) ? c : null };
+  }
+  if (['student_lookup', 'student_progress', 'children_progress'].includes(intent)) {
+    return { name: String(p.name || '').trim().slice(0, 60) };
   }
   return {};
 }
@@ -736,6 +786,11 @@ async function assistantCommand(req, env, me) {
   const b = await body(req);
   const command = String(b.command || b.q || '').trim().slice(0, 1000);
   if (command.length < 2) return J({ error: 'لم يصلني أمر واضح. حاول مرة أخرى.' }, 400);
+
+  /* حد يومي للأوامر الصوتية */
+  const vk = 'v:' + me.id + ':' + dayNow();
+  const vUsed = parseInt((await env.LIMITS.get(vk)) || '0', 10);
+  if (vUsed >= 80) return J({ error: 'استهلكت أوامرك الصوتية اليومية. جرّب غدًا.' }, 429);
 
   const allowed = PERMISSIONS[me.role] || [];
 
@@ -794,6 +849,10 @@ kids = الأبناء
 - attendance: {"stage":رقم الصف,"status":"p حاضر أو a غائب أو l متأخر أو e بعذر","names":["أسماء الطلاب"],"rest_status":"p أو a أو null","day":"YYYY-MM-DD أو null"}
 - exam_management: {"op":"close","code":"رمز الامتحان من 6 أرقام"}
 - attendance_query: {"stage":رقم الصف أو null لكل الصفوف,"day":"YYYY-MM-DD أو null لليوم","status":"a متغيب أو l متأخر أو e بعذر أو p حاضر"}
+- grade_entry: {"student":"اسم الطالب","title":"عنوان التقييم مثل اختبار الشهر","score":الدرجة,"max":الدرجة العظمى,"stage":رقم الصف أو null}
+- student_lookup: {"name":"اسم الطالب"} (للمعلم والمدير: السؤال عن درجات أو حضور طالب معين)
+- student_progress: {} (الطالب يسأل عن درجاته أو حضوره هو)
+- children_progress: {"name":"اسم الابن أو فارغ"} (ولي الأمر يسأل عن أبنائه)
 للسؤال عن المتغيبين أو المتأخرين (مثل: من المتغيب اليوم؟) استخدم attendance_query، وهو استعلام فقط ولا يسجّل شيئًا. أما تسجيل الغياب فيستخدم attendance.
 أرقام الصفوف: الأول=0 والثاني=1 والثالث=2 والرابع=3 والخامس=4 والسادس=5 والسابع=6 والثامن=7 والتاسع=8 والأول الثانوي=9 والثاني الثانوي=10 والثالث الثانوي=11.
 إذا نقصت معلومة أساسية فاستخدم action = none واطلب المعلومة الناقصة في reply.
@@ -805,6 +864,7 @@ kids = الأبناء
   }, 25000);
 
   if (!r.text) return J({ error: 'تعذر فهم الأمر حاليًا', detail: String(r.err).slice(0, 200) }, 502);
+  await env.LIMITS.put(vk, String(vUsed + 1), { expirationTtl: 172800 });
 
   let result;
   try {
@@ -833,6 +893,17 @@ kids = الأبناء
     } catch (e) {
       console.error(e);
       return J({ ok: true, reply: 'تعذّر جلب بيانات الحضور الآن.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+    }
+  }
+
+  if (['student_lookup', 'student_progress', 'children_progress'].includes(intent)) {
+    try {
+      const pr = cleanParams(intent, result.params);
+      const txt = await progressQuery(env, me, intent, pr.name);
+      return J({ ok: true, reply: txt, action: 'answer', intent, target: '', requiresConfirmation: false, executed: true });
+    } catch (e) {
+      console.error(e);
+      return J({ ok: true, reply: 'تعذّر جلب البيانات الآن.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
     }
   }
 
