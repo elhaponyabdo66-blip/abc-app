@@ -1,3 +1,4 @@
+
 name: Build APK
 
 on:
@@ -91,6 +92,24 @@ jobs:
 
       - name: Sync Capacitor
         run: npx cap sync android
+
+      - name: Verify Push Notifications plugin
+        run: |
+          FILE="android/app/src/main/assets/capacitor.plugins.json"
+
+          if [ ! -f "$FILE" ]; then
+            echo "ERROR: Capacitor plugin registry not found"
+            find android -name "capacitor.plugins.json"
+            exit 1
+          fi
+
+          if ! grep -qi "PushNotifications" "$FILE"; then
+            echo "ERROR: PushNotifications is not registered"
+            cat "$FILE"
+            exit 1
+          fi
+
+          echo "SUCCESS: PushNotifications plugin is registered"
 
       - name: Build APK
         run: |
