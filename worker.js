@@ -94,13 +94,52 @@ async function gemini(env, payload, timeout) {
 
 /* ---------- Firebase Cloud Messaging ---------- */
 
+class FcmError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'FcmError';
+    this.code = code;
+  }
+}
+
+const FCM_TIMEOUT = 10000;
+let fcmCache = null;
+
+const FCM_HINTS = {
+  UNREGISTERED: 'الرمز لم يعد صالحًا وحُذف تلقائيًا. سجّل الدخول من التطبيق ليُسجَّل رمز جديد.',
+  NOT_FOUND: 'الرمز أو المشروع غير موجود لدى Firebase، وحُذف الرمز. إن تكرر مع كل الأجهزة فتحقق من project_id.',
+  SENDER_ID_MISMATCH: 'الرمز تابع لمشروع Firebase مختلف عن مشروع حساب الخدمة. طابق project_id مع google-services.json في التطبيق.',
+  PERMISSION_DENIED: 'فعّل Firebase Cloud Messaging API في Google Cloud، وتأكد أن لحساب الخدمة صلاحية إرسال الإشعارات.',
+  UNAUTHENTICATED: 'رفضت Firebase رمز المصادقة. تحقق من حساب الخدمة وأعد المحاولة.',
+  INVALID_ARGUMENT: 'طلب غير صالح أو رمز جهاز غير صالح.',
+  QUOTA_EXCEEDED: 'تجاوزت حصة الإرسال. أعد المحاولة لاحقًا.',
+  UNAVAILABLE: 'خدمة Firebase غير متاحة مؤقتًا. أعد المحاولة.',
+  INTERNAL: 'خطأ داخلي في Firebase. أعد المحاولة.',
+  TIMEOUT: 'انتهت مهلة الاتصال بـ Firebase.',
+  NETWORK: 'تعذّر الاتصال بـ Firebase.'
+};
+
 function pemToArrayBuffer(pem) {
-  const base64 = String(pem)
+  const text = String(pem);
+
+  if (/BEGIN RSA PRIVATE KEY/.test(text)) {
+    throw new FcmError('KEY_FORMAT', 'المفتاح الخاص بصيغة RSA قديمة، المطلوب PKCS8 (BEGIN PRIVATE KEY)');
+  }
+
+  const base64 = text
     .replace(/-----BEGIN PRIVATE KEY-----/g, '')
     .replace(/-----END PRIVATE KEY-----/g, '')
     .replace(/\s/g, '');
 
-  const binary = atob(base64);
+  if (!base64) throw new FcmError('KEY_FORMAT', 'المفتاح الخاص فارغ');
+
+  let binary;
+  try {
+    binary = atob(base64);
+  } catch {
+    throw new FcmError('KEY_FORMAT', 'المفتاح الخاص ليس Base64 صالحًا (قد يكون مقطوعًا)');
+  }
+
   const bytes = new Uint8Array(binary.length);
 
   for (let i = 0; i < binary.length; i++) {
@@ -110,30 +149,57 @@ function pemToArrayBuffer(pem) {
   return bytes.buffer;
 }
 
+function readServiceAccount(env) {
+  let svc = env.FCM_SERVICE_ACCOUNT_JSON;
+
+  if (!svc) throw new FcmError('SA_MISSING', 'السر FCM_SERVICE_ACCOUNT_JSON غير مضبوط');
+
+  if (typeof svc === 'string') {
+    let s = svc.trim().replace(/^\uFEFF/, '');
+
+    if (s && s[0] !== '{' && s[0] !== '"') {
+      try { s = atob(s); } catch { /* ليس Base64 */ }
+    }
+
+    try {
+      svc = JSON.parse(s);
+      if (typeof svc === 'string') svc = JSON.parse(svc);
+    } catch {
+      throw new FcmError('SA_JSON_INVALID', 'محتوى FCM_SERVICE_ACCOUNT_JSON ليس JSON صالحًا (قد يكون مقطوعًا أو ملصوقًا ناقصًا)');
+    }
+  }
+
+  if (!svc || typeof svc !== 'object') {
+    throw new FcmError('SA_JSON_INVALID', 'محتوى FCM_SERVICE_ACCOUNT_JSON ليس كائن JSON');
+  }
+
+  const missing = ['project_id', 'client_email', 'private_key'].filter(k => !svc[k]);
+  if (svc.type !== 'service_account') missing.unshift('type=service_account');
+  if (missing.length) {
+    throw new FcmError('SA_INCOMPLETE', 'حساب الخدمة ناقص: ' + missing.join(', '));
+  }
+
+  return {
+    projectId: String(svc.project_id),
+    clientEmail: String(svc.client_email),
+    // بعض طرق اللصق تحوّل أسطر المفتاح إلى \n نصية
+    privateKey: String(svc.private_key).replace(/\\n/g, '\n')
+  };
+}
+
 async function getFcmAccessToken(env) {
-  let service;
-
-  try {
-    service = JSON.parse(env.FCM_SERVICE_ACCOUNT_JSON);
-  } catch {
-    throw new Error('Invalid Firebase service account JSON');
-  }
-
-  if (
-    service.type !== 'service_account' ||
-    !service.project_id ||
-    !service.client_email ||
-    !service.private_key
-  ) {
-    throw new Error('Incomplete Firebase service account');
-  }
-
+  const svc = readServiceAccount(env);
   const now = Math.floor(Date.now() / 1000);
+
+  if (fcmCache && fcmCache.email === svc.clientEmail && fcmCache.exp - 60 > now) {
+    return { accessToken: fcmCache.token, projectId: svc.projectId };
+  }
+
   const endpoint = 'https://oauth2.googleapis.com/token';
 
   const header = { alg: 'RS256', typ: 'JWT' };
   const claims = {
-    iss: service.client_email,
+    iss: svc.clientEmail,
     scope: 'https://www.googleapis.com/auth/firebase.messaging',
     aud: endpoint,
     iat: now,
@@ -144,59 +210,97 @@ async function getFcmAccessToken(env) {
     b64u(enc.encode(JSON.stringify(header))) + '.' +
     b64u(enc.encode(JSON.stringify(claims)));
 
-  const privateKey = await crypto.subtle.importKey(
-    'pkcs8',
-    pemToArrayBuffer(service.private_key),
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  let signature;
 
-  const signature = await crypto.subtle.sign(
-    'RSASSA-PKCS1-v1_5',
-    privateKey,
-    enc.encode(unsigned)
-  );
+  try {
+    const privateKey = await crypto.subtle.importKey(
+      'pkcs8',
+      pemToArrayBuffer(svc.privateKey),
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+
+    signature = await crypto.subtle.sign(
+      'RSASSA-PKCS1-v1_5',
+      privateKey,
+      enc.encode(unsigned)
+    );
+  } catch (e) {
+    if (e instanceof FcmError) throw e;
+    throw new FcmError('KEY_INVALID', 'تعذّر قراءة المفتاح الخاص private_key (تالف أو غير مكتمل)');
+  }
 
   const assertion = unsigned + '.' + b64u(signature);
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-      assertion
-    })
-  });
+  let response;
+
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion
+      }),
+      signal: AbortSignal.timeout(FCM_TIMEOUT)
+    });
+  } catch (e) {
+    throw new FcmError('OAUTH_NETWORK', 'تعذّر الاتصال بخدمة مصادقة Google');
+  }
 
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok || !data.access_token) {
-    throw new Error('Firebase OAuth authentication failed');
+    const why = [data.error, data.error_description].filter(Boolean).join(' - ').slice(0, 150);
+    throw new FcmError('OAUTH_REJECTED', 'رفضت Google المصادقة (' + response.status + ')' + (why ? ': ' + why : ''));
   }
+
+  fcmCache = {
+    email: svc.clientEmail,
+    token: data.access_token,
+    exp: now + (Number(data.expires_in) || 3600)
+  };
 
   return {
     accessToken: data.access_token,
-    projectId: service.project_id
+    projectId: svc.projectId
   };
 }
 
 function isUnregisteredFcmToken(result) {
-  const details = result?.error?.details || [];
-  return details.some(x => x.errorCode === 'UNREGISTERED');
+  const err = result?.error || {};
+  const details = err.details || [];
+  return details.some(x => x.errorCode === 'UNREGISTERED') || err.status === 'NOT_FOUND';
 }
 
-async function sendPushToUser(env, userId, title, message, extraData = {}) {
-  const rows = await env.DB.prepare(
-    'SELECT token FROM push_tokens WHERE user_id=?'
-  ).bind(userId).all();
+function fcmErrorInfo(status, data) {
+  const err = (data && data.error) || {};
+  const detail = (err.details || []).find(x => x && x.errorCode);
+  return {
+    code: String((detail && detail.errorCode) || err.status || ('HTTP_' + status)),
+    status,
+    message: String(err.message || '').slice(0, 200)
+  };
+}
 
-  const devices = rows.results || [];
-  const result = { devices: devices.length, sent: 0, failed: 0 };
+const PUSH_MAX = 200;
+const PUSH_CONCURRENCY = 10;
+const CTXS = new WeakMap();
 
-  if (!devices.length) return result;
+/* الإرسال إلى قائمة رموز أجهزة. يحذف الرمز فقط عند UNREGISTERED أو NOT_FOUND */
+async function sendPushToTokens(env, tokens, title, message, extraData = {}) {
+  const list = [...new Set((tokens || []).filter(Boolean))];
+  const result = { devices: list.length, sent: 0, failed: 0, errors: [], projectId: null, truncated: 0 };
 
-  const auth = await getFcmAccessToken(env);
+  if (!list.length) return result;
+
+  const targets = list.slice(0, PUSH_MAX);
+  result.truncated = list.length - targets.length;
+
+  let auth = await getFcmAccessToken(env);
+  result.projectId = auth.projectId;
+
   const endpoint =
     'https://fcm.googleapis.com/v1/projects/' +
     encodeURIComponent(auth.projectId) +
@@ -210,52 +314,117 @@ async function sendPushToUser(env, userId, title, message, extraData = {}) {
     }
   }
 
-  for (const device of devices) {
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': 'Bearer ' + auth.accessToken,
-          'Content-Type': 'application/json'
+  const seen = {};
+  const note = (code, status, msg) => {
+    if (!seen[code]) {
+      seen[code] = { code, status, count: 0, message: msg, hint: FCM_HINTS[code] || '' };
+      result.errors.push(seen[code]);
+    }
+    seen[code].count++;
+  };
+
+  const sendOne = token => fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Authorization': 'Bearer ' + auth.accessToken,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      message: {
+        token,
+        notification: {
+          title: String(title).slice(0, 100),
+          body: String(message).slice(0, 500)
         },
-        body: JSON.stringify({
-          message: {
-            token: device.token,
-            notification: {
-              title: String(title).slice(0, 100),
-              body: String(message).slice(0, 500)
-            },
-            data,
-            android: { priority: 'HIGH' }
-          }
-        })
-      });
+        data,
+        android: { priority: 'HIGH' }
+      }
+    }),
+    signal: AbortSignal.timeout(FCM_TIMEOUT)
+  });
+
+  // تجديد رمز الوصول مرة واحدة مشتركة بين كل الأجهزة عند 401
+  let refreshing = null;
+  const refresh = () => (refreshing = refreshing || (async () => {
+    fcmCache = null;
+    auth = await getFcmAccessToken(env);
+  })());
+
+  const deliver = async token => {
+    try {
+      let response = await sendOne(token);
+
+      if (response.status === 401) {
+        await refresh();
+        response = await sendOne(token);
+      }
 
       const responseData = await response.json().catch(() => ({}));
 
       if (response.ok) {
         result.sent++;
-      } else {
-        result.failed++;
-
-        if (isUnregisteredFcmToken(responseData)) {
-          await env.DB.prepare(
-            'DELETE FROM push_tokens WHERE token=?'
-          ).bind(device.token).run();
-        }
+        return;
       }
-    } catch {
+
       result.failed++;
+      const info = fcmErrorInfo(response.status, responseData);
+      note(info.code, info.status, info.message);
+
+      // الحذف فقط عند UNREGISTERED أو NOT_FOUND.
+      // لا نحذف عند SENDER_ID_MISMATCH أو PERMISSION_DENIED أو غيرها لأن السبب في الإعدادات.
+      if (isUnregisteredFcmToken(responseData)) {
+        await env.DB.prepare(
+          'DELETE FROM push_tokens WHERE token=?'
+        ).bind(token).run();
+      }
+    } catch (e) {
+      result.failed++;
+      if (e instanceof FcmError) note(e.code, 0, e.message);
+      else note(e && e.name === 'TimeoutError' ? 'TIMEOUT' : 'NETWORK', 0, '');
     }
+  };
+
+  for (let i = 0; i < targets.length; i += PUSH_CONCURRENCY) {
+    await Promise.all(targets.slice(i, i + PUSH_CONCURRENCY).map(deliver));
+  }
+
+  if (result.errors.length) {
+    console.error('FCM send errors:', JSON.stringify(result.errors.map(x => ({ code: x.code, status: x.status, count: x.count, message: x.message }))));
   }
 
   return result;
 }
 
+/* إرسال إلى كل أجهزة مستخدم واحد */
+async function sendPushToUser(env, userId, title, message, extraData = {}) {
+  const rows = await env.DB.prepare(
+    'SELECT token FROM push_tokens WHERE user_id=?'
+  ).bind(userId).all();
+
+  return sendPushToTokens(env, (rows.results || []).map(r => r.token), title, message, extraData);
+}
+
+/* إرسال إلى جمهور إعلان بنفس قواعد ظهور الإعلانات في /ann:
+   stage = null: كل الحسابات الفعّالة. stage = رقم: الإدارة والمعلمون، وطلاب الصف، وأولياء أمورهم */
+async function sendPushToAudience(env, stage, title, message, extraData = {}) {
+  const st = stage === null || stage === undefined ? null : +stage;
+
+  const rows = st === null
+    ? await env.DB.prepare(
+        'SELECT pt.token AS token FROM push_tokens pt JOIN users u ON u.id=pt.user_id WHERE u.active=1'
+      ).all()
+    : await env.DB.prepare(
+        "SELECT pt.token AS token FROM push_tokens pt JOIN users u ON u.id=pt.user_id WHERE u.active=1 AND (u.role IN ('admin','teacher') OR (u.role='student' AND u.stage=?) OR (u.role='parent' AND u.id IN (SELECT l.parent_id FROM links l JOIN users s ON s.id=l.student_id WHERE s.stage=? AND s.active=1)))"
+      ).bind(st, st).all();
+
+  return sendPushToTokens(env, (rows.results || []).map(r => r.token), title, message, extraData);
+}
+
 /* ---------- التطبيق والمسارات ---------- */
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
+    CTXS.set(req, ctx);
     if (req.method === 'OPTIONS') return new Response(null, { headers: CORS });
     const u = new URL(req.url), p = u.pathname, post = req.method === 'POST';
     if (p === '/' && !post) return new Response('ok', { headers: CORS });
@@ -278,7 +447,7 @@ export default {
         }
 
         if (!env.FCM_SERVICE_ACCOUNT_JSON) {
-          return J({ error: 'إعداد Firebase غير مكتمل على الخادم' }, 500);
+          return J({ error: 'إعداد Firebase غير مكتمل على الخادم', code: 'SA_MISSING' }, 500);
         }
 
         try {
@@ -290,19 +459,38 @@ export default {
             { type: 'test' }
           );
 
-          return J({
+          const out = {
             ok: result.sent > 0,
             sent: result.sent,
             failed: result.failed,
             devices: result.devices,
-            message: result.sent > 0
-              ? 'تم إرسال طلب الإشعار إلى Firebase.'
-              : 'لم يتم إرسال الإشعار. تحقق من تسجيل جهازك.'
-          });
+            errors: result.errors,
+            project_id: result.projectId
+          };
+
+          // لا توجد أجهزة مسجلة
+          if (!result.devices) {
+            out.message = 'لا توجد أجهزة مسجلة لحسابك الحالي. سجّل الدخول من التطبيق على الهاتف أولًا.';
+            return J({ ...out, error: out.message }, 404);
+          }
+
+          // توجد أجهزة وفشلت كل عمليات الإرسال
+          if (result.sent === 0) {
+            out.message = 'فشل إرسال الإشعار إلى كل الأجهزة (' + result.failed + '). راجع حقل errors.';
+            return J({ ...out, error: out.message }, 502);
+          }
+
+          out.message = result.failed
+            ? 'تم الإرسال إلى ' + result.sent + ' من ' + result.devices + ' أجهزة.'
+            : 'تم إرسال الإشعار عبر Firebase.';
+          return J(out);
         } catch (e) {
-          console.error('FCM test failed');
+          const code = e instanceof FcmError ? e.code : 'SERVER_ERROR';
+          console.error('FCM test failed [' + code + ']: ' + (e && e.message));
           return J({
-            error: 'تعذّر إرسال اختبار Firebase. تحقق من إعدادات الخدمة.'
+            error: 'تعذّر إرسال اختبار Firebase. تحقق من إعدادات الخدمة.',
+            code,
+            detail: String((e && e.message) || e).slice(0, 200)
           }, 502);
         }
       }
@@ -326,6 +514,9 @@ export default {
 };
 
 /* تسجيل رمز إشعار الهاتف لجميع الحسابات المسجلة */
+const PUSH_TOKEN_RE = /^[A-Za-z0-9_:.\-]{20,4096}$/;
+const PUSH_MAX_PER_USER = 10;
+
 async function registerPush(req, env, me) {
   if (!ROLES.includes(me.role)) {
     return J({ error: 'نوع الحساب غير مسموح' }, 403);
@@ -334,7 +525,7 @@ async function registerPush(req, env, me) {
   const b = await body(req);
   const token = typeof b.token === 'string' ? b.token.trim() : '';
 
-  if (!token || token.length > 4096) {
+  if (!PUSH_TOKEN_RE.test(token)) {
     return J({ error: 'رمز الإشعار غير صالح' }, 400);
   }
 
@@ -349,14 +540,27 @@ async function registerPush(req, env, me) {
       updated_at = excluded.updated_at
   `).bind(me.id, token, now, now).run();
 
+  // حد أقصى لأجهزة كل مستخدم: نحذف الأقدم (لا يؤثر على نجاح التسجيل إن فشل)
+  try {
+    await env.DB.prepare(
+      'DELETE FROM push_tokens WHERE user_id=? AND token NOT IN (SELECT token FROM push_tokens WHERE user_id=? ORDER BY updated_at DESC LIMIT ?)'
+    ).bind(me.id, me.id, PUSH_MAX_PER_USER).run();
+  } catch (e) {
+    console.error('push token cleanup failed:', e && e.message);
+  }
+
   return J({
     ok: true,
     message: 'تم تسجيل جهاز الإشعارات بنجاح'
   });
 }
 
-/* إلغاء تسجيل جهاز المستخدم الحالي */
+/* إلغاء تسجيل جهاز المستخدم الحالي فقط */
 async function unregisterPush(req, env, me) {
+  if (!ROLES.includes(me.role)) {
+    return J({ error: 'نوع الحساب غير مسموح' }, 403);
+  }
+
   const b = await body(req);
   const token = typeof b.token === 'string' ? b.token.trim() : '';
 
@@ -839,7 +1043,14 @@ async function school(req, env, u, p, me) {
     if (stage === -1) return J({ error: 'صف غير صحيح' }, 400);
     const id = 'a' + rid(7);
     await db.prepare('INSERT INTO ann (id,author,stage,title,body,ts) VALUES (?,?,?,?,?,?)').bind(id, me.id, stage, title, text, Date.now()).run();
-    return J({ id });
+    // إشعار اختياري: يُرسل فقط إذا طلب التطبيق ذلك صراحة (push: true). لا يؤثر على نشر الإعلان إن فشل.
+    if (b.push === true) {
+      const job = sendPushToAudience(env, stage, title, text.slice(0, 200), { type: 'announcement', id })
+        .catch(e => console.error('announcement push failed [' + (e && e.code || 'ERR') + ']: ' + (e && e.message)));
+      const cx = CTXS.get(req);
+      if (cx && cx.waitUntil) cx.waitUntil(job); else await job;
+    }
+    return J({ id, push: b.push === true });
   }
   if (p === '/ann/del' && req.method === 'POST') {
     if (!staff(me)) return J({ error: 'للمعلمين والإدارة فقط' }, 403);
