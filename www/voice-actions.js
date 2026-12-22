@@ -1,4 +1,3 @@
-
 /* ---------- ABC Voice Actions ---------- */
 /* يُحمَّل بعد tutor.js وقبل main.js */
 
@@ -102,7 +101,8 @@ async function prepAnnouncement(p) {
         {
           title: p.title,
           body: p.body,
-          stage: p.stage
+          stage: p.stage,
+          push: true
         },
         30000
       );
@@ -427,9 +427,8 @@ const SOFT_NAV = {
 
 /* ---------- التأكيد الصوتي ---------- */
 
-async function runConfirmed(prep, params) {
-  const pr = await prep(params);
-
+/* pr = { err } أو { summary, run }: يقرأ الملخص، ينتظر نعم أو لا، وينفذ run عند التأكيد */
+async function confirmAndRun(pr) {
   if (pr.err) {
     await sayWait(pr.err);
     return;
@@ -476,6 +475,39 @@ async function runConfirmed(prep, params) {
   );
 }
 
+/* المسار القديم: تجهيز الأمر من الواجهة (يُستخدم إن لم تدعم نسخة الخادم التنفيذ) */
+async function runConfirmed(prep, params) {
+  await confirmAndRun(await prep(params));
+}
+
+/* المسار الجديد: الخادم جهّز المعاينة وهو الذي ينفذ بعد التأكيد ويعيد التحقق من الصلاحيات */
+async function runServerSide(d) {
+  const summary = String(d.reply || '')
+    .replace(/\s*هل تؤكد\s*[؟?]?\s*$/, '')
+    .trim();
+
+  await confirmAndRun({
+    summary,
+
+    run: async () => {
+      const r = await req(
+        d.execute,
+        {
+          intent: d.intent,
+          params: d.params || {},
+          confirm: true
+        },
+        30000
+      );
+
+      const x = r && r.d;
+
+      return (x && (x.reply || x.error)) ||
+        'تعذّر تنفيذ الأمر.';
+    }
+  });
+}
+
 /* ---------- التنقل السريع ---------- */
 
 const _NAVW = {
@@ -497,7 +529,8 @@ const _NAVW = {
 function quickNav(cmd) {
   const t = _nrm(cmd);
 
-  if (!/^(افتح|اذهب|روح|خذني|وريني|ورني|اعرض)/.test(t)) {
+  /* أفعال الفتح الصريحة فقط. وريني واعرض تُترك للخادم لأنها غالبًا سؤال عن بيانات */
+  if (!/^(افتح|اذهب|روح|خذني)/.test(t)) {
     return false;
   }
 
@@ -564,6 +597,13 @@ smartVoiceCommand = async function(command) {
    * يجب فحصها قبل التنقل حتى لا يفتح صفحة الحضور فقط.
    */
   if (d.requiresConfirmation) {
+    /* نسخة الخادم الجديدة: معاينة وتنفيذ من الخادم */
+    if (d.execute && d.intent) {
+      await runServerSide(d);
+      return;
+    }
+
+    /* نسخة الخادم القديمة: التجهيز والتنفيذ من الواجهة */
     const prep = PREP[d.intent];
 
     if (prep) {
