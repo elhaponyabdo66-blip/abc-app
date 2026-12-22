@@ -318,6 +318,7 @@ function fcmErrorInfo(status, data) {
   };
 }
 
+const PUSH_CHANNEL_ID = 'abc_default';
 const PUSH_MAX = 200;
 const PUSH_CONCURRENCY = 10;
 const CTXS = new WeakMap();
@@ -371,7 +372,11 @@ async function sendPushToTokens(env, tokens, title, message, extraData = {}) {
           body: String(message).slice(0, 500)
         },
         data,
-        android: { priority: 'HIGH' }
+        android: {
+          priority: 'HIGH',
+          // قناة الإشعارات التي ينشئها التطبيق؛ إن لم تكن موجودة على الجهاز تستخدم Firebase القناة الافتراضية
+          notification: { channel_id: PUSH_CHANNEL_ID, sound: 'default' }
+        }
       }
     }),
     signal: AbortSignal.timeout(FCM_TIMEOUT)
