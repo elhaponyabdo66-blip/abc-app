@@ -152,38 +152,72 @@ function pemToArrayBuffer(pem) {
 function readServiceAccount(env) {
   let svc = env.FCM_SERVICE_ACCOUNT_JSON;
 
-  if (!svc) throw new FcmError('SA_MISSING', 'السر FCM_SERVICE_ACCOUNT_JSON غير مضبوط');
+  if (svc === undefined || svc === null || svc === '') {
+    throw new FcmError('SA_MISSING', 'السر FCM_SERVICE_ACCOUNT_JSON غير مضبوط');
+  }
 
   if (typeof svc === 'string') {
-    let s = svc.trim().replace(/^\uFEFF/, '');
+    // إزالة BOM والمسافات الزائدة
+    let s = svc.replace(/^\uFEFF/, '').trim();
 
+    // إذا لم يبدأ بـ { أو " فنعتبره Base64
     if (s && s[0] !== '{' && s[0] !== '"') {
-      try { s = atob(s); } catch { /* ليس Base64 */ }
+      try {
+        s = atob(s.replace(/\s/g, '')).replace(/^\xEF\xBB\xBF/, '').replace(/^\uFEFF/, '').trim();
+      } catch {
+        throw new FcmError('SA_JSON_INVALID', 'القيمة ليست JSON ولا Base64 صالحًا');
+      }
     }
 
+    // رسائل أخطاء JSON.parse الأصلية قد تقتبس جزءًا من النص، لذلك نستبدلها برسالة ثابتة
     try {
       svc = JSON.parse(s);
-      if (typeof svc === 'string') svc = JSON.parse(svc);
+      // حالة نص JSON مغلّف بعلامات اقتباس (مُرمَّز مرتين)
+      if (typeof svc === 'string') svc = JSON.parse(svc.trim());
     } catch {
       throw new FcmError('SA_JSON_INVALID', 'محتوى FCM_SERVICE_ACCOUNT_JSON ليس JSON صالحًا (قد يكون مقطوعًا أو ملصوقًا ناقصًا)');
     }
   }
 
-  if (!svc || typeof svc !== 'object') {
+  if (!svc || typeof svc !== 'object' || Array.isArray(svc)) {
     throw new FcmError('SA_JSON_INVALID', 'محتوى FCM_SERVICE_ACCOUNT_JSON ليس كائن JSON');
   }
 
-  const missing = ['project_id', 'client_email', 'private_key'].filter(k => !svc[k]);
-  if (svc.type !== 'service_account') missing.unshift('type=service_account');
+  // أشهر خطأ: وضع ملف google-services.json الخاص بالتطبيق بدل مفتاح حساب الخدمة
+  if ((svc.project_info || svc.client) && !svc.private_key) {
+    throw new FcmError(
+      'SA_WRONG_FILE',
+      'هذا ملف google-services.json الخاص بالتطبيق وليس مفتاح حساب الخدمة. ' +
+      'حمّل مفتاح حساب الخدمة من Firebase: Project settings ثم Service accounts ثم Generate new private key'
+    );
+  }
+
+  const missing = ['type', 'project_id', 'client_email', 'private_key'].filter(k => !svc[k]);
   if (missing.length) {
-    throw new FcmError('SA_INCOMPLETE', 'حساب الخدمة ناقص: ' + missing.join(', '));
+    // أسماء الحقول الموجودة فقط (دون قيمها) للمساعدة في التشخيص
+    const found = Object.keys(svc).join(', ').slice(0, 120);
+    throw new FcmError('SA_INCOMPLETE', 'حساب الخدمة ناقص: ' + missing.join(', ') + '. الحقول الموجودة: ' + found);
+  }
+
+  if (svc.type !== 'service_account') {
+    throw new FcmError('SA_INCOMPLETE', 'قيمة type يجب أن تكون service_account');
+  }
+
+  if (!String(svc.client_email).includes('@')) {
+    throw new FcmError('SA_INCOMPLETE', 'client_email غير صالح');
+  }
+
+  // بعض طرق اللصق تحوّل أسطر المفتاح إلى \n نصية، ونوحّد نهايات الأسطر
+  const privateKey = String(svc.private_key).replace(/\\n/g, '\n').replace(/\r/g, '').trim();
+
+  if (!privateKey.includes('BEGIN PRIVATE KEY')) {
+    throw new FcmError('KEY_FORMAT', 'private_key لا يبدأ بـ BEGIN PRIVATE KEY (قد يكون ناقصًا)');
   }
 
   return {
     projectId: String(svc.project_id),
     clientEmail: String(svc.client_email),
-    // بعض طرق اللصق تحوّل أسطر المفتاح إلى \n نصية
-    privateKey: String(svc.private_key).replace(/\\n/g, '\n')
+    privateKey
   };
 }
 
