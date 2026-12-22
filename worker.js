@@ -543,6 +543,7 @@ export default {
       if (['/ann', '/ann/post', '/ann/del', '/report'].includes(p)) return await school(req, env, u, p, me);
       if (p === '/ask' && post) return await ask(req, env, me);
       if (p === '/assistant/command' && post) return await assistantCommand(req, env, me);
+      if (p === '/assistant/execute' && post) return await assistantExecute(req, env, me);
       if (p.startsWith('/exam/')) return await exam(req, env, u, p, me);
       return J({ error: 'مسار غير معروف' }, 404);
     } catch (e) {
@@ -1280,6 +1281,193 @@ function cleanParams(intent, p) {
   return {};
 }
 
+/* ---------- تنفيذ الأوامر الصوتية فعليًا ---------- */
+
+const STATUS_WORD = { p: 'حاضر', a: 'غائب', l: 'متأخر', e: 'غائب بعذر' };
+const listNames = (arr, n = 8) => arr.slice(0, n).join('، ') + (arr.length > n ? ' وآخرون' : '');
+
+/* مطابقة اسم منطوق مع قائمة طلاب: تطابق تام أولًا، ثم احتواء كل كلمات الاسم */
+function matchStudents(rows, name) {
+  const q = nrm(name);
+  if (!q) return [];
+  const exact = rows.filter(r => nrm(r.name) === q);
+  if (exact.length) return exact;
+  const parts = q.split(/\s+/).filter(Boolean);
+  return rows.filter(r => { const n = nrm(r.name); return parts.every(w => n.includes(w)); });
+}
+
+async function studentRows(env, stage) {
+  return stage === null || stage === undefined
+    ? (await env.DB.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 ORDER BY name LIMIT 1000").all()).results
+    : (await env.DB.prepare("SELECT id,name,stage FROM users WHERE role='student' AND active=1 AND stage=? ORDER BY name LIMIT 500").bind(stage).all()).results;
+}
+
+/* كل خطة ترجع { error } أو { preview, run }. المعاينة لا تكتب شيئًا، و run هو التنفيذ الفعلي */
+async function planAttendance(env, p, me) {
+  if (p.stage === null) return { error: 'لم أحدد الصف. قل مثلًا: سجّل غياب أحمد وعلي في الصف الثالث.' };
+  if (!p.names.length && !p.rest_status) return { error: 'لم أفهم أسماء الطلاب أو الحالة المطلوبة.' };
+  if (p.names.length && !p.status) return { error: 'لم أفهم الحالة: حاضر أم غائب أم متأخر أم بعذر؟' };
+
+  const day = p.day || dayNow();
+  const rows = await studentRows(env, p.stage);
+  const stageName = STAGE_NAMES[p.stage] || 'الصف المحدد';
+  if (!rows.length) return { error: 'لا يوجد طلاب مسجلون في ' + stageName + '.' };
+
+  const marks = new Map(), named = {}, notFound = [], ambiguous = [];
+  for (const nm of p.names) {
+    const m = matchStudents(rows, nm);
+    if (!m.length) notFound.push(nm);
+    else if (m.length > 1) ambiguous.push('«' + nm + '» يطابق: ' + listNames(m.map(x => x.name), 4));
+    else if (!marks.has(m[0].id)) {
+      marks.set(m[0].id, p.status);
+      (named[p.status] = named[p.status] || []).push(m[0].name);
+    }
+  }
+  if (notFound.length) return { error: 'لم أجد في ' + stageName + ' الطالب: ' + listNames(notFound) + '. لم أسجّل شيئًا.' };
+  if (ambiguous.length) return { error: 'يوجد تشابه في الأسماء. ' + ambiguous.join('. ') + '. اذكر الاسم كاملًا. لم أسجّل شيئًا.' };
+
+  let rest = 0;
+  if (p.rest_status) {
+    for (const r of rows) if (!marks.has(r.id)) { marks.set(r.id, p.rest_status); rest++; }
+  }
+
+  const parts = ['a', 'l', 'e', 'p'].filter(s => named[s]).map(s => STATUS_WORD[s] + ': ' + listNames(named[s]));
+  if (rest) parts.push('والباقون (' + rest + ') ' + STATUS_WORD[p.rest_status]);
+  const dayLabel = day === dayNow() ? 'اليوم' : day;
+
+  return {
+    preview: 'سأسجّل في ' + stageName + ' ' + dayLabel + ' — ' + parts.join('، ') + '. هل تؤكد؟',
+    run: async () => {
+      const sql = 'INSERT INTO attendance (student_id,day,status,note,by_id,ts) VALUES (?,?,?,?,?,?) ON CONFLICT(student_id,day) DO UPDATE SET status=excluded.status,note=excluded.note,by_id=excluded.by_id,ts=excluded.ts';
+      const now = Date.now();
+      await env.DB.batch([...marks].map(([id, s]) => env.DB.prepare(sql).bind(id, day, s, '', me.id, now)));
+      return { reply: 'تم تسجيل الحضور لـ ' + marks.size + ' طالبًا في ' + stageName + '.', data: { saved: marks.size, day, stage: p.stage } };
+    }
+  };
+}
+
+async function planGrade(env, p, me) {
+  if (!p.name) return { error: 'من هو الطالب؟ اذكر اسمه.' };
+  if (!p.title) return { error: 'ما عنوان التقييم؟ مثل اختبار الشهر.' };
+  if (p.score === null || p.max === null) return { error: 'اذكر الدرجة والدرجة العظمى، مثل ثمانية عشر من عشرين.' };
+  if (p.score < 0 || p.score > p.max) return { error: 'الدرجة يجب أن تكون بين صفر والدرجة العظمى.' };
+
+  const rows = await studentRows(env, p.stage);
+  const m = matchStudents(rows, p.name);
+  if (!m.length) return { error: 'لم أجد طالبًا باسم «' + p.name + '».' };
+  if (m.length > 1) return { error: 'الاسم «' + p.name + '» يطابق أكثر من طالب: ' + listNames(m.map(x => x.name + ' (' + (STAGE_NAMES[x.stage] || 'بدون صف') + ')'), 4) + '. اذكر الاسم كاملًا أو الصف.' };
+
+  const st = m[0];
+  return {
+    preview: 'سأسجّل للطالب ' + st.name + ' درجة ' + p.score + ' من ' + p.max + ' في «' + p.title + '». هل تؤكد؟',
+    run: async () => {
+      const id = 'g' + rid(7);
+      await env.DB.prepare('INSERT INTO grades (id,student_id,subject,title,score,max,day,src,by_id,ts) VALUES (?,?,?,?,?,?,?,NULL,?,?)')
+        .bind(id, st.id, null, p.title, p.score, p.max, dayNow(), me.id, Date.now()).run();
+      return { reply: 'تم تسجيل درجة ' + st.name + ': ' + p.score + ' من ' + p.max + '.', data: { id } };
+    }
+  };
+}
+
+async function planAnnouncement(env, p, me, ctx) {
+  if (p.title.length < 2 || !p.body) return { error: 'لم أفهم عنوان الإعلان أو نصه. قل: انشر إعلانًا عنوانه كذا ونصه كذا.' };
+  const where = p.stage === null ? 'لكل المدرسة' : 'لطلاب ' + (STAGE_NAMES[p.stage] || 'الصف المحدد');
+  return {
+    preview: 'سأنشر إعلانًا بعنوان «' + p.title + '» ' + where + ' وأرسل إشعارًا للأجهزة المسجلة. هل تؤكد؟',
+    run: async () => {
+      const id = 'a' + rid(7);
+      await env.DB.prepare('INSERT INTO ann (id,author,stage,title,body,ts) VALUES (?,?,?,?,?,?)').bind(id, me.id, p.stage, p.title, p.body, Date.now()).run();
+      const job = sendPushToAudience(env, p.stage, p.title, p.body.slice(0, 200), { type: 'announcement', id })
+        .catch(e => console.error('announcement push failed [' + (e && e.code || 'ERR') + ']: ' + (e && e.message)));
+      if (ctx && ctx.waitUntil) ctx.waitUntil(job); else await job;
+      return { reply: 'تم نشر الإعلان ' + where + '.', data: { id } };
+    }
+  };
+}
+
+async function planExamClose(env, p, me) {
+  if (!p.code) return { error: 'اذكر رمز الامتحان المكوّن من ستة أرقام.' };
+  const raw = await env.LIMITS.get('exam:' + p.code);
+  if (!raw) return { error: 'لا يوجد امتحان بالرمز ' + p.code + '.' };
+  const ex = JSON.parse(raw);
+  if (me.role !== 'admin' && ex.owner !== me.id) return { error: 'هذا الامتحان ليس لك.' };
+  if (await env.LIMITS.get('closed:' + p.code)) return { error: 'هذا الامتحان مغلق مسبقًا.' };
+  return {
+    preview: 'سأغلق الامتحان «' + String(ex.pub && ex.pub.title || '').slice(0, 60) + '» (الرمز ' + p.code + ') فلا يدخله طالب جديد. هل تؤكد؟',
+    run: async () => {
+      await env.LIMITS.put('closed:' + p.code, '1', { expirationTtl: 60 * 86400 });
+      return { reply: 'تم إغلاق الامتحان ' + p.code + '.', data: { closed: true } };
+    }
+  };
+}
+
+const PLANNERS = {
+  attendance: planAttendance,
+  grade_entry: planGrade,
+  publish_announcement: planAnnouncement,
+  exam_management: planExamClose
+};
+
+/* ملخص المدرسة للمدير */
+async function reportSummary(env) {
+  const q = async (sql, ...a) => (await env.DB.prepare(sql).bind(...a).all()).results;
+  const out = [];
+  try {
+    const u = await q('SELECT role, COUNT(*) AS c FROM users WHERE active=1 GROUP BY role');
+    const n = r => (u.find(x => x.role === r) || { c: 0 }).c;
+    out.push('في المدرسة ' + n('student') + ' طالبًا و' + n('teacher') + ' معلمًا و' + n('parent') + ' ولي أمر.');
+  } catch (e) { console.error(e); }
+  try {
+    const a = await q('SELECT status, COUNT(*) AS c FROM attendance WHERE day=? GROUP BY status', dayNow());
+    if (!a.length) out.push('لم يُسجَّل الحضور اليوم بعد.');
+    else out.push('حضور اليوم: ' + ['p', 'a', 'l', 'e'].map(s => ((a.find(x => x.status === s) || { c: 0 }).c) + ' ' + STATUS_WORD[s]).join('، ') + '.');
+  } catch (e) { console.error(e); }
+  try { out.push('عدد الطلاب الذين يحتاجون متابعة: ' + (await alertList(env.DB)).length + '.'); } catch (e) { console.error(e); }
+  try { out.push('عدد الدروس في المكتبة: ' + (await env.DB.prepare('SELECT COUNT(*) AS c FROM lib').first()).c + '.'); } catch (e) { console.error(e); }
+  return out.join(' ') || 'تعذّر جلب الملخص الآن.';
+}
+
+/* آخر الإعلانات بنفس قواعد ظهورها في /ann */
+async function announcementsSummary(env, me) {
+  const base = 'SELECT a.title,a.body FROM ann a';
+  let rows;
+  if (me.role === 'student') {
+    rows = (await env.DB.prepare(base + ' WHERE a.stage IS NULL OR a.stage=? ORDER BY a.ts DESC LIMIT 3').bind(me.stage === undefined ? null : me.stage).all()).results;
+  } else if (me.role === 'parent') {
+    const st = (await env.DB.prepare('SELECT DISTINCT u.stage AS stage FROM links l JOIN users u ON u.id=l.student_id WHERE l.parent_id=? AND u.stage IS NOT NULL').bind(me.id).all()).results.map(x => x.stage);
+    rows = (await env.DB.prepare(base + ' WHERE a.stage IS NULL' + (st.length ? ' OR a.stage IN (' + st.map(() => '?').join(',') + ')' : '') + ' ORDER BY a.ts DESC LIMIT 3').bind(...st).all()).results;
+  } else {
+    rows = (await env.DB.prepare(base + ' ORDER BY a.ts DESC LIMIT 3').all()).results;
+  }
+  if (!rows.length) return 'لا توجد إعلانات حاليًا.';
+  return 'آخر الإعلانات. ' + rows.map((r, i) => (i + 1) + ': ' + r.title + '. ' + String(r.body).slice(0, 120)).join(' ');
+}
+
+/* التنفيذ بعد تأكيد المستخدم: يعيد التحقق من الدور والمدخلات من الخادم ولا يثق بالواجهة */
+async function assistantExecute(req, env, me) {
+  const b = await body(req);
+  const intent = String(b.intent || '');
+
+  if (!SENSITIVE.includes(intent)) return J({ error: 'إجراء غير مدعوم' }, 400);
+  if (!(PERMISSIONS[me.role] || []).includes(intent) || !staff(me)) return J({ error: 'ليس لديك صلاحية لهذا الإجراء' }, 403);
+  if (b.confirm !== true) return J({ error: 'يلزم تأكيد الإجراء قبل تنفيذه', needsConfirmation: true }, 400);
+
+  const planner = PLANNERS[intent];
+  if (!planner) {
+    return J({ ok: true, executed: false, intent, reply: 'هذا الأمر غير مدعوم صوتيًا بعد. استخدم الصفحة المخصصة له في التطبيق.' });
+  }
+
+  try {
+    const plan = await planner(env, cleanParams(intent, b.params), me, CTXS.get(req));
+    if (plan.error) return J({ ok: false, executed: false, intent, reply: plan.error });
+    const r = await plan.run();
+    return J({ ok: true, executed: true, intent, reply: r.reply, data: r.data || null });
+  } catch (e) {
+    console.error('assistant execute failed [' + intent + ']:', e && e.message);
+    return J({ ok: false, executed: false, intent, reply: 'تعذّر تنفيذ الأمر الآن. لم يتم حفظ شيء.' }, 500);
+  }
+}
+
 async function assistantCommand(req, env, me) {
   if (!env.GEMINI_API_KEY) return J({ error: 'مفتاح Gemini غير مضبوط على الخادم' }, 500);
 
@@ -1352,6 +1540,8 @@ kids = الأبناء
 - student_lookup: {"name":"اسم الطالب"} (للمعلم والمدير: السؤال عن درجات أو حضور طالب معين)
 - student_progress: {} (الطالب يسأل عن درجاته أو حضوره هو)
 - children_progress: {"name":"اسم الابن أو فارغ"} (ولي الأمر يسأل عن أبنائه)
+- reports: {} (ملخص أحوال المدرسة، للمدير فقط)
+- announcements: {} (قراءة آخر الإعلانات، لولي الأمر)
 للسؤال عن المتغيبين أو المتأخرين (مثل: من المتغيب اليوم؟) استخدم attendance_query، وهو استعلام فقط ولا يسجّل شيئًا. أما تسجيل الغياب فيستخدم attendance.
 أرقام الصفوف: الأول=0 والثاني=1 والثالث=2 والرابع=3 والخامس=4 والسادس=5 والسابع=6 والثامن=7 والتاسع=8 والأول الثانوي=9 والثاني الثانوي=10 والثالث الثانوي=11.
 إذا نقصت معلومة أساسية فاستخدم action = none واطلب المعلومة الناقصة في reply.
@@ -1403,6 +1593,31 @@ kids = الأبناء
     } catch (e) {
       console.error(e);
       return J({ ok: true, reply: 'تعذّر جلب البيانات الآن.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+    }
+  }
+
+  if (intent === 'reports' || intent === 'announcements') {
+    try {
+      const txt = intent === 'reports' ? await reportSummary(env) : await announcementsSummary(env, me);
+      return J({ ok: true, reply: txt, action: 'answer', intent, target: '', requiresConfirmation: false, executed: true });
+    } catch (e) {
+      console.error(e);
+      return J({ ok: true, reply: 'تعذّر جلب البيانات الآن.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+    }
+  }
+
+  // أوامر التنفيذ: نجهّز معاينة دقيقة من قاعدة البيانات دون كتابة أي شيء، والتنفيذ يتم في /assistant/execute بعد التأكيد
+  if (PLANNERS[intent]) {
+    try {
+      const params = cleanParams(intent, result.params);
+      const plan = await PLANNERS[intent](env, params, me, null);
+      if (plan.error) {
+        return J({ ok: true, reply: plan.error, action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
+      }
+      return J({ ok: true, reply: plan.preview, action: 'answer', intent, target: '', params, requiresConfirmation: true, executed: false, execute: '/assistant/execute' });
+    } catch (e) {
+      console.error(e);
+      return J({ ok: true, reply: 'تعذّر تجهيز الأمر الآن. لم يتم حفظ شيء.', action: 'answer', intent: 'none', target: '', requiresConfirmation: false, executed: false });
     }
   }
 
