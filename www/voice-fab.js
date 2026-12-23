@@ -1,6 +1,6 @@
 
 /* ---------- ABC Voice Floating Button ---------- */
-/* متوافق مع tutor.js و voice-actions.js */
+/* متوافق مع tutor.js و voice-actions.js و HeyAbcPlugin */
 
 (function () {
   'use strict';
@@ -8,6 +8,8 @@
   let button = null;
   let busy = false;
   let wakeWasStopped = false;
+  let wakeListenerRegistered = false;
+  let wakeEventBusy = false;
 
   function getCurrentUser() {
     try {
@@ -33,14 +35,12 @@
 
     if (existing) {
       button = existing;
-
       if (button.dataset.abcVoiceBound === '1') return;
     } else {
       button = document.createElement('button');
       button.id = 'abc-voice-fab';
       button.type = 'button';
       button.textContent = '🎤';
-
       button.setAttribute('aria-label', 'تشغيل المساعد الصوتي');
 
       button.style.cssText = [
@@ -108,7 +108,6 @@
     paint('busy');
 
     try {
-      // إيقاف الاستماع الدائم مؤقتًا
       if (typeof deactivateHeyABC === 'function') {
         await deactivateHeyABC();
         wakeWasStopped = true;
@@ -121,8 +120,6 @@
       const command = await listen('ar-SA');
 
       if (typeof command === 'string' && command.trim().length >= 2) {
-        // تمرير الأمر إلى voice-actions.js
-        // وهو المسؤول عن معالجة الأمر والرد والتأكيد.
         await smartVoiceCommand(command.trim());
       } else {
         if (typeof say === 'function') {
@@ -145,7 +142,6 @@
       busy = false;
       paint('idle');
 
-      // لا نعيد تشغيل Hey ABC إلا إذا أوقفناه من هنا.
       const currentUser = getCurrentUser();
 
       if (
@@ -165,8 +161,53 @@
     }
   }
 
+  /* استقبال حدث Hey ABC من Android */
+
+  async function registerWakeWordListener() {
+    if (wakeListenerRegistered) return;
+
+    const plugin =
+      window.ABCHeyAbc ||
+      window.Capacitor?.Plugins?.HeyAbc;
+
+    if (!plugin || typeof plugin.addListener !== 'function') {
+      console.error('ABC HeyAbc plugin or addListener is unavailable');
+      return;
+    }
+
+    try {
+      await plugin.addListener('wakeWordDetected', async function (event) {
+        console.log('ABC wakeWordDetected received:', event);
+
+        if (wakeEventBusy || busy) return;
+
+        if (document.visibilityState !== 'visible') {
+          console.log('ABC wake event received while app is not visible');
+          return;
+        }
+
+        wakeEventBusy = true;
+
+        try {
+          await startVoiceCommand();
+        } catch (error) {
+          console.error('ABC wake command error:', error);
+        } finally {
+          wakeEventBusy = false;
+        }
+      });
+
+      wakeListenerRegistered = true;
+      console.log('ABC Hey ABC listener registered');
+
+    } catch (error) {
+      console.error('ABC wake listener registration failed:', error);
+    }
+  }
+
   function init() {
     createButton();
+    registerWakeWordListener();
   }
 
   if (document.readyState === 'loading') {
