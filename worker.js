@@ -544,12 +544,18 @@ export default {
       if (p === '/ask' && post) return await ask(req, env, me);
       if (p === '/assistant/command' && post) return await assistantCommand(req, env, me);
       if (p === '/assistant/execute' && post) return await assistantExecute(req, env, me);
+      if (p.startsWith('/tt/')) return await tt(req, env, u, p, me);
       if (p.startsWith('/exam/')) return await exam(req, env, u, p, me);
       return J({ error: 'مسار غير معروف' }, 404);
     } catch (e) {
       console.error(e);
       return J({ error: 'خطأ في الخادم' }, 500);
     }
+  },
+
+  /* Cron Trigger كل دقيقة: تنبيهات الحصص */
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(classReminders(env).catch(e => console.error('class reminders failed:', e && e.message)));
   }
 };
 
@@ -1142,6 +1148,247 @@ async function ask(req, env, me) {
   if (!text) return J({ error: r.err || 'تعذّر الحصول على إجابة، حاول مرة أخرى' }, 502);
   await env.LIMITS.put(kk, String(used + 1), { expirationTtl: 172800 });
   return J({ a: text, left: lim - used - 1 });
+}
+
+/* ---------- جدول الحصص والتنبيه قبل الحصة وتسجيل الحصص المعطاة ---------- */
+
+/* الجداول تُنشأ تلقائيًا عند أول استخدام (IF NOT EXISTS) ولا تمس أي جدول موجود */
+const TT_DDL = [
+  'CREATE TABLE IF NOT EXISTS tt_periods (no INTEGER PRIMARY KEY, start_time TEXT NOT NULL, end_time TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS tt_slots (id TEXT PRIMARY KEY, day INTEGER NOT NULL, period_no INTEGER NOT NULL, stage INTEGER NOT NULL, subject TEXT NOT NULL, teacher_id TEXT NOT NULL, created_day TEXT NOT NULL, deleted_day TEXT)',
+  'CREATE UNIQUE INDEX IF NOT EXISTS tt_slot_teacher ON tt_slots(day, period_no, teacher_id) WHERE deleted_day IS NULL',
+  'CREATE UNIQUE INDEX IF NOT EXISTS tt_slot_stage ON tt_slots(day, period_no, stage) WHERE deleted_day IS NULL',
+  'CREATE TABLE IF NOT EXISTS tt_given (slot_id TEXT NOT NULL, day TEXT NOT NULL, teacher_id TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (slot_id, day))',
+  'CREATE TABLE IF NOT EXISTS tt_notified (slot_id TEXT NOT NULL, day TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (slot_id, day))',
+  'CREATE TABLE IF NOT EXISTS tt_off (day TEXT PRIMARY KEY)'
+];
+let ttReady = false;
+
+async function ensureTT(env) {
+  if (ttReady) return;
+  await env.DB.batch(TT_DDL.map(s => env.DB.prepare(s)));
+  ttReady = true;
+}
+
+/* التوقيت المحلي (ليبيا UTC+2) و dow: 0 = الأحد */
+function localNow() {
+  const iso = new Date(Date.now() + 2 * 3600 * 1000).toISOString();
+  const day = iso.slice(0, 10);
+  return { day, hm: iso.slice(11, 16), dow: new Date(day + 'T00:00:00Z').getUTCDay() };
+}
+const okHM = x => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(x));
+const hmMin = s => +String(s).slice(0, 2) * 60 + +String(s).slice(3, 5);
+const stageLabel = n => STAGE_NAMES[n] || 'الصف';
+
+async function tt(req, env, u, p, me) {
+  await ensureTT(env);
+
+  const db = env.DB, get = req.method === 'GET', post = req.method === 'POST';
+  const isAdmin = me.role === 'admin';
+  const canTeach = me.role === 'teacher' || me.role === 'admin';
+
+  /* ---- قراءة ---- */
+  if (p === '/tt/periods' && get) {
+    return J({ periods: (await db.prepare('SELECT no,start_time,end_time FROM tt_periods ORDER BY no').all()).results });
+  }
+
+  if (p === '/tt/slots' && get) {
+    let sql = 'SELECT s.id,s.day,s.period_no,s.stage,s.subject,s.teacher_id,u.name AS teacher,p.start_time,p.end_time FROM tt_slots s JOIN users u ON u.id=s.teacher_id LEFT JOIN tt_periods p ON p.no=s.period_no WHERE s.deleted_day IS NULL';
+    const args = [];
+
+    if (me.role === 'teacher') {
+      sql += ' AND s.teacher_id=?'; args.push(me.id);
+    } else if (me.role === 'student') {
+      if (me.stage === null || me.stage === undefined) return J({ slots: [] });
+      sql += ' AND s.stage=?'; args.push(me.stage);
+    } else if (me.role === 'parent') {
+      const st = (await db.prepare('SELECT DISTINCT u.stage AS stage FROM links l JOIN users u ON u.id=l.student_id WHERE l.parent_id=? AND u.stage IS NOT NULL').bind(me.id).all()).results.map(x => x.stage);
+      if (!st.length) return J({ slots: [] });
+      sql += ' AND s.stage IN (' + st.map(() => '?').join(',') + ')'; args.push(...st);
+    } else {
+      const sv = u.searchParams.get('stage'), tv = u.searchParams.get('teacher');
+      if (sv !== null && sv !== '') {
+        if (!Number.isInteger(+sv)) return J({ error: 'صف غير صحيح' }, 400);
+        sql += ' AND s.stage=?'; args.push(+sv);
+      }
+      if (tv) { sql += ' AND s.teacher_id=?'; args.push(String(tv)); }
+    }
+
+    sql += ' ORDER BY s.day, s.period_no';
+    return J({ slots: (await db.prepare(sql).bind(...args).all()).results });
+  }
+
+  if (p === '/tt/today' && get) {
+    if (!canTeach) return J({ error: 'للمعلمين فقط' }, 403);
+    const t = localNow();
+    const off = !!(await db.prepare('SELECT 1 AS x FROM tt_off WHERE day=?').bind(t.day).first());
+    const rows = (await db.prepare(
+      'SELECT s.id,s.period_no,s.stage,s.subject,p.start_time,p.end_time,g.ts AS given_ts FROM tt_slots s JOIN tt_periods p ON p.no=s.period_no LEFT JOIN tt_given g ON g.slot_id=s.id AND g.day=? WHERE s.teacher_id=? AND s.day=? AND s.deleted_day IS NULL AND s.created_day<=? ORDER BY s.period_no'
+    ).bind(t.day, me.id, t.dow, t.day).all()).results;
+
+    return J({
+      day: t.day, off,
+      slots: rows.map(r => {
+        const given = !!r.given_ts;
+        const started = t.hm >= r.start_time, ended = t.hm >= r.end_time;
+        return {
+          id: r.id, period_no: r.period_no, start_time: r.start_time, end_time: r.end_time,
+          stage: r.stage, stage_name: stageLabel(r.stage), subject: r.subject, given,
+          can_give: !off && !given && started,
+          state: given ? 'given' : (!started ? 'upcoming' : (ended ? 'late' : 'open'))
+        };
+      })
+    });
+  }
+
+  if (p === '/tt/report' && get) {
+    if (!isAdmin) return J({ error: 'للإدارة فقط' }, 403);
+    return J(await ttReport(env));
+  }
+
+  if (!post) return J({ error: 'مسار غير معروف' }, 404);
+
+  /* ---- المعلم: أعطيت الحصة ---- */
+  if (p === '/tt/give') {
+    if (!canTeach) return J({ error: 'للمعلمين فقط' }, 403);
+    const b = await body(req);
+    const t = localNow();
+    const s = await db.prepare('SELECT s.id,s.day,s.teacher_id,p.start_time FROM tt_slots s JOIN tt_periods p ON p.no=s.period_no WHERE s.id=? AND s.deleted_day IS NULL').bind(String(b.slot)).first();
+    if (!s || s.teacher_id !== me.id) return J({ error: 'الحصة غير موجودة في جدولك' }, 404);
+    if (s.day !== t.dow) return J({ error: 'هذه الحصة ليست في جدول اليوم' }, 400);
+    if (await db.prepare('SELECT 1 AS x FROM tt_off WHERE day=?').bind(t.day).first()) return J({ error: 'اليوم عطلة' }, 400);
+    if (t.hm < s.start_time) return J({ error: 'لم تبدأ الحصة بعد' }, 400);
+    if (await db.prepare('SELECT 1 AS x FROM tt_given WHERE slot_id=? AND day=?').bind(s.id, t.day).first()) return J({ ok: true, already: true });
+    await db.prepare('INSERT OR IGNORE INTO tt_given (slot_id, day, teacher_id, ts) VALUES (?,?,?,?)').bind(s.id, t.day, me.id, Date.now()).run();
+    return J({ ok: true, already: false });
+  }
+
+  /* ---- الإدارة فقط ---- */
+  if (!isAdmin) return J({ error: 'للإدارة فقط' }, 403);
+  const b = await body(req);
+
+  if (p === '/tt/period') {
+    const no = intOrNull(b.no), st = String(b.start || ''), en = String(b.end || '');
+    if (no === null || no < 1 || no > 20) return J({ error: 'رقم الحصة من 1 إلى 20' }, 400);
+    if (!okHM(st) || !okHM(en) || st >= en) return J({ error: 'وقت البداية والنهاية غير صحيح (مثال 08:00 و08:45)' }, 400);
+    const others = (await db.prepare('SELECT no,start_time,end_time FROM tt_periods WHERE no<>?').bind(no).all()).results;
+    const clash = others.find(o => st < o.end_time && en > o.start_time);
+    if (clash) return J({ error: 'يتداخل وقتها مع الحصة رقم ' + clash.no }, 409);
+    await db.prepare('INSERT INTO tt_periods (no,start_time,end_time) VALUES (?,?,?) ON CONFLICT(no) DO UPDATE SET start_time=excluded.start_time,end_time=excluded.end_time').bind(no, st, en).run();
+    return J({ ok: true });
+  }
+
+  if (p === '/tt/period/del') {
+    const no = intOrNull(b.no);
+    if (no === null) return J({ error: 'رقم غير صحيح' }, 400);
+    if (await db.prepare('SELECT 1 AS x FROM tt_slots WHERE period_no=? AND deleted_day IS NULL').bind(no).first()) return J({ error: 'توجد حصص في الجدول بهذا الرقم. احذفها أولًا' }, 409);
+    await db.prepare('DELETE FROM tt_periods WHERE no=?').bind(no).run();
+    return J({ ok: true });
+  }
+
+  if (p === '/tt/slot') {
+    const day = intOrNull(b.day), period = intOrNull(b.period), stage = intOrNull(b.stage);
+    const subject = String(b.subject || '').trim().slice(0, 40);
+    if (day === null || day < 0 || day > 6) return J({ error: 'اليوم غير صحيح' }, 400);
+    if (stage === null || stage < 0 || stage > 40) return J({ error: 'اختر الصف' }, 400);
+    if (!subject) return J({ error: 'اكتب اسم المادة' }, 400);
+    const per = period === null ? null : await db.prepare('SELECT no,end_time FROM tt_periods WHERE no=?').bind(period).first();
+    if (!per) return J({ error: 'الحصة غير معرّفة. أضف وقتها أولًا' }, 400);
+    const th = await db.prepare("SELECT id,name FROM users WHERE id=? AND active=1 AND role IN ('teacher','admin')").bind(String(b.teacher)).first();
+    if (!th) return J({ error: 'اختر معلمًا' }, 400);
+
+    const c1 = await db.prepare('SELECT stage FROM tt_slots WHERE day=? AND period_no=? AND teacher_id=? AND deleted_day IS NULL').bind(day, period, th.id).first();
+    if (c1) return J({ error: 'المعلم ' + th.name + ' لديه حصة في هذا الوقت مع ' + stageLabel(c1.stage) }, 409);
+    const c2 = await db.prepare('SELECT u.name AS teacher FROM tt_slots s JOIN users u ON u.id=s.teacher_id WHERE s.day=? AND s.period_no=? AND s.stage=? AND s.deleted_day IS NULL').bind(day, period, stage).first();
+    if (c2) return J({ error: stageLabel(stage) + ' لديه حصة في هذا الوقت مع المعلم ' + c2.teacher }, 409);
+
+    // إن كانت حصة اليوم قد انتهت وقتها فلا تُحسب فائتة، ويبدأ احتسابها من الغد
+    const t = localNow();
+    const createdDay = day === t.dow && t.hm >= per.end_time ? dayShift(t.day, 1) : t.day;
+    const id = 'tt' + rid(7);
+    try {
+      await db.prepare('INSERT INTO tt_slots (id,day,period_no,stage,subject,teacher_id,created_day) VALUES (?,?,?,?,?,?,?)').bind(id, day, period, stage, subject, th.id, createdDay).run();
+    } catch (e) {
+      if (/UNIQUE/i.test(String(e && e.message))) return J({ error: 'يوجد تعارض في هذا الوقت' }, 409);
+      throw e;
+    }
+    return J({ id });
+  }
+
+  if (p === '/tt/slot/del') {
+    // حذف ناعم: تبقى الحصص التي أُعطيت قبل الحذف ضمن الإحصاء
+    await db.prepare('UPDATE tt_slots SET deleted_day=? WHERE id=? AND deleted_day IS NULL').bind(localNow().day, String(b.id)).run();
+    return J({ ok: true });
+  }
+
+  if (p === '/tt/off') {
+    if (!okDay(b.day)) return J({ error: 'تاريخ غير صحيح' }, 400);
+    if (b.on === false) await db.prepare('DELETE FROM tt_off WHERE day=?').bind(String(b.day)).run();
+    else await db.prepare('INSERT OR IGNORE INTO tt_off (day) VALUES (?)').bind(String(b.day)).run();
+    return J({ ok: true });
+  }
+
+  return J({ error: 'مسار غير معروف' }, 404);
+}
+
+/* تقرير الحصص المعطاة والفائتة لكل معلم: أسبوع (آخر 7 أيام) وشهر (آخر 30 يومًا) */
+async function ttReport(env) {
+  const db = env.DB, t = localNow();
+  const slots = (await db.prepare('SELECT s.id,s.day,s.teacher_id,s.created_day,s.deleted_day,u.name AS teacher,p.end_time FROM tt_slots s JOIN users u ON u.id=s.teacher_id JOIN tt_periods p ON p.no=s.period_no').all()).results;
+  const from30 = dayShift(t.day, -29);
+  const given = new Set((await db.prepare('SELECT slot_id,day FROM tt_given WHERE day>=? AND day<=?').bind(from30, t.day).all()).results.map(r => r.slot_id + '|' + r.day));
+  const off = new Set((await db.prepare('SELECT day FROM tt_off WHERE day>=?').bind(from30).all()).results.map(r => r.day));
+
+  const build = n => {
+    const from = dayShift(t.day, -(n - 1)), by = {};
+    for (let i = 0; i < n; i++) {
+      const date = dayShift(from, i);
+      if (off.has(date)) continue;
+      const dow = new Date(date + 'T00:00:00Z').getUTCDay();
+      for (const s of slots) {
+        if (s.day !== dow || date < s.created_day || (s.deleted_day && date >= s.deleted_day)) continue;
+        if (date === t.day && t.hm < s.end_time) continue; // لم تنتهِ حصة اليوم بعد
+        const r = by[s.teacher_id] = by[s.teacher_id] || { id: s.teacher_id, name: s.teacher, scheduled: 0, given: 0, missed: 0 };
+        r.scheduled++;
+        if (given.has(s.id + '|' + date)) r.given++; else r.missed++;
+      }
+    }
+    const teachers = Object.values(by).sort((a, b) => b.missed - a.missed || a.name.localeCompare(b.name));
+    return {
+      from, to: t.day, teachers,
+      total: teachers.reduce((a, x) => ({ scheduled: a.scheduled + x.scheduled, given: a.given + x.given, missed: a.missed + x.missed }), { scheduled: 0, given: 0, missed: 0 })
+    };
+  };
+
+  return { today: t.day, week: build(7), month: build(30) };
+}
+
+/* تنبيه المعلم قبل حصته بدقيقة. يعمل من Cron Trigger كل دقيقة، ولا يكرر التنبيه لنفس الحصة */
+async function classReminders(env) {
+  if (!env.DB || !env.FCM_SERVICE_ACCOUNT_JSON) return;
+  await ensureTT(env);
+
+  const t = localNow();
+  if (await env.DB.prepare('SELECT 1 AS x FROM tt_off WHERE day=?').bind(t.day).first()) return;
+
+  const nowMin = hmMin(t.hm);
+  const rows = (await env.DB.prepare(
+    'SELECT s.id,s.stage,s.subject,s.teacher_id,p.start_time FROM tt_slots s JOIN tt_periods p ON p.no=s.period_no JOIN users u ON u.id=s.teacher_id WHERE s.day=? AND s.deleted_day IS NULL AND s.created_day<=? AND u.active=1'
+  ).bind(t.dow, t.day).all()).results;
+
+  for (const r of rows) {
+    const diff = hmMin(r.start_time) - nowMin;
+    if (diff < 0 || diff > 1) continue; // دقيقة قبل البداية، أو لحظة البداية إن تأخر التشغيل
+
+    const claim = await env.DB.prepare('INSERT OR IGNORE INTO tt_notified (slot_id, day, ts) VALUES (?,?,?)').bind(r.id, t.day, Date.now()).run();
+    if (!(claim && claim.meta && claim.meta.changes)) continue;
+
+    try {
+      await sendPushToUser(env, r.teacher_id, diff ? 'حصتك بعد دقيقة' : 'حصتك تبدأ الآن', stageLabel(r.stage) + ' — ' + r.subject, { type: 'class_reminder', slot: r.id });
+    } catch (e) {
+      console.error('class reminder failed [' + (e && e.code || 'ERR') + ']: ' + (e && e.message));
+    }
+  }
 }
 
 /* ---------- مساعد ABC الذكي: تحليل الأوامر ---------- */
