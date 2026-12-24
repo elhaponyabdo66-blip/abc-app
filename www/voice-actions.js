@@ -22,6 +22,16 @@ const ST_AR = {
 /* ---------- القراءة الصوتية ---------- */
 
 function sayWait(text) {
+  /* النطق الواضح من arabic-voice.js: تحويل الأوقات والتواريخ وقراءة بطيئة وبصوت عربي */
+  if (typeof speakClear === 'function') {
+    const after = () => new Promise(r => setTimeout(r, 300));
+    return speakClear(text).then(after, after);
+  }
+
+  return sayWaitLegacy(text);
+}
+
+function sayWaitLegacy(text) {
   return new Promise(res => {
     if (!text) return res();
 
@@ -523,7 +533,8 @@ const _NAVW = {
   ann: ['الإعلانات', 'الاعلانات'],
   users: ['المستخدمين', 'إدارة المستخدمين'],
   report: ['التقارير'],
-  kids: ['الأبناء']
+  kids: ['الأبناء'],
+  tt: ['جدول الحصص', 'الجدول', 'حصصي']
 };
 
 function quickNav(cmd) {
