@@ -181,6 +181,13 @@
 
         if (wakeEventBusy || busy) return;
 
+        // tutor.js يعالج نفس الحدث عبر abc-hey-wake ويسبق هذا المستمع في الترتيب،
+        // فنتجنب فتح جلسة استماع ثانية معه في الوقت نفسه.
+        if (typeof heyABCCommandRunning !== 'undefined' && heyABCCommandRunning) {
+          console.log('ABC wake already handled by tutor.js');
+          return;
+        }
+
         if (document.visibilityState !== 'visible') {
           console.log('ABC wake event received while app is not visible');
           return;
