@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -208,6 +207,11 @@ permissions = [
     "android.permission.FOREGROUND_SERVICE_MICROPHONE",
     "android.permission.POST_NOTIFICATIONS",
     "android.permission.WAKE_LOCK",
+    # فتح التطبيق عند سماع العبارة وهو مغلق أو في الخلفية
+    "android.permission.SYSTEM_ALERT_WINDOW",
+    "android.permission.USE_FULL_SCREEN_INTENT",
+    # منع الهاتف من إيقاف الاستماع لتوفير البطارية
+    "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
 ]
 
 existing = {
@@ -262,6 +266,7 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -272,6 +277,7 @@ import android.media.MediaRecorder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.FeatureConfig
@@ -288,16 +294,40 @@ class HeyAbcWakeWordService : Service() {
 
         private const val TAG = "HeyABC"
         private const val CHANNEL_ID = "abc_wake_word"
+        private const val ALERT_CHANNEL_ID = "abc_wake_open"
         private const val NOTIFICATION_ID = 7301
+        private const val ALERT_NOTIFICATION_ID = 7302
         private const val SAMPLE_RATE = 16000
+
+        // أقل فاصل بين محاولتي فتح للتطبيق، حتى لا يتكرر الفتح مع كل سماع
+        private const val RELAUNCH_GAP_MS = 8000L
+
+        // مدة بقاء إشارة السماع بانتظار أن تجهز الواجهة بعد فتح التطبيق
+        private const val PENDING_TTL_MS = 20000L
 
         private const val MODEL_DIR =
             "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+
+        @Volatile
+        private var pendingWakeAt = 0L
+
+        fun markPendingWake() {
+            pendingWakeAt = System.currentTimeMillis()
+        }
+
+        /** true إذا وُجدت إشارة سماع حديثة لم تُسلَّم للواجهة بعد */
+        fun consumePendingWake(): Boolean {
+            val at = pendingWakeAt
+            pendingWakeAt = 0L
+            return at != 0L &&
+                System.currentTimeMillis() - at <= PENDING_TTL_MS
+        }
     }
 
     @Volatile
     private var running = false
 
+    private var lastLaunchAt = 0L
     private var recorder: AudioRecord? = null
     private var spotter: KeywordSpotter? = null
     private var audioThread: Thread? = null
@@ -365,6 +395,9 @@ class HeyAbcWakeWordService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager =
+                getSystemService(NotificationManager::class.java)
+
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "ABC voice assistant",
@@ -372,9 +405,16 @@ class HeyAbcWakeWordService : Service() {
             )
 
             channel.description = "Hey ABC listening service"
+            manager.createNotificationChannel(channel)
 
-            getSystemService(NotificationManager::class.java)
-                .createNotificationChannel(channel)
+            val alert = NotificationChannel(
+                ALERT_CHANNEL_ID,
+                "ABC open app",
+                NotificationManager.IMPORTANCE_HIGH
+            )
+
+            alert.description = "Open ABC School after Hey ABC"
+            manager.createNotificationChannel(alert)
         }
     }
 
@@ -393,6 +433,75 @@ class HeyAbcWakeWordService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
+    }
+
+    /**
+     * يفتح التطبيق عند سماع العبارة.
+     * مع إذن "العرض فوق التطبيقات الأخرى" يسمح أندرويد بفتح الواجهة من الخلفية مباشرة،
+     * وبدونه نعرض إشعارًا عاجلًا يفتح التطبيق بلمسة واحدة.
+     */
+    private fun openApp() {
+        val now = System.currentTimeMillis()
+        if (now - lastLaunchAt < RELAUNCH_GAP_MS) return
+        lastLaunchAt = now
+
+        val launch =
+            packageManager.getLaunchIntentForPackage(packageName)
+                ?: return
+
+        launch.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        )
+        launch.putExtra("from_wake_word", true)
+
+        if (Settings.canDrawOverlays(this)) {
+            try {
+                startActivity(launch)
+                return
+            } catch (e: Exception) {
+                Log.e(TAG, "Direct app launch failed", e)
+            }
+        }
+
+        showOpenNotification(launch)
+    }
+
+    private fun showOpenNotification(launch: Intent) {
+        try {
+            var flags = PendingIntent.FLAG_UPDATE_CURRENT
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                flags = flags or PendingIntent.FLAG_IMMUTABLE
+            }
+
+            val pending =
+                PendingIntent.getActivity(this, 0, launch, flags)
+
+            val builder =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Notification.Builder(this, ALERT_CHANNEL_ID)
+                } else {
+                    @Suppress("DEPRECATION")
+                    Notification.Builder(this)
+                }
+
+            val notification = builder
+                .setContentTitle("ABC School")
+                .setContentText("سمعت Hey ABC. اضغط لفتح التطبيق")
+                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentIntent(pending)
+                .setFullScreenIntent(pending, true)
+                .setAutoCancel(true)
+                .build()
+
+            getSystemService(NotificationManager::class.java)
+                .notify(ALERT_NOTIFICATION_ID, notification)
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Open-app notification failed", e)
+        }
     }
 
     private fun startDetection() {
@@ -485,10 +594,15 @@ class HeyAbcWakeWordService : Service() {
                                 Log.i(TAG, "Hey ABC detected")
                                 kws.reset(stream)
 
+                                // نسجّل الإشارة أولًا ليستلمها التطبيق إن فُتح بعد الآن
+                                markPendingWake()
+
                                 sendBroadcast(
                                     Intent(ACTION_WAKE_WORD)
                                         .setPackage(packageName)
                                 )
+
+                                openApp()
                             }
                         }
                     }
@@ -562,7 +676,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import com.getcapacitor.JSObject
 import com.getcapacitor.PermissionState
 import com.getcapacitor.Plugin
@@ -590,6 +707,9 @@ class HeyAbcPlugin : Plugin() {
             context: Context?,
             intent: Intent?
         ) {
+            // الواجهة حاضرة وستستلم الإشارة الآن، فلا نبقيها معلّقة
+            HeyAbcWakeWordService.consumePendingWake()
+
             val data = JSObject()
             data.put("keyword", "HEY ABC")
             notifyListeners("wakeWordDetected", data, true)
@@ -620,6 +740,15 @@ class HeyAbcPlugin : Plugin() {
         }
 
         receiverRegistered = true
+
+        // سُمعت العبارة والتطبيق مغلق ثم فُتح بسببها: نسلّم الإشارة للواجهة
+        // وتبقى محفوظة حتى تضيف الواجهة مستمعها (retainUntilConsumed)
+        if (HeyAbcWakeWordService.consumePendingWake()) {
+            val data = JSObject()
+            data.put("keyword", "HEY ABC")
+            data.put("fromBackground", true)
+            notifyListeners("wakeWordDetected", data, true)
+        }
     }
 
     @PluginMethod
@@ -684,6 +813,49 @@ class HeyAbcPlugin : Plugin() {
         val result = JSObject()
         result.put("stopped", true)
         call.resolve(result)
+    }
+
+    /** حالة الإعدادات التي يحتاجها فتح التطبيق بالصوت */
+    @PluginMethod
+    fun getStatus(call: PluginCall) {
+        val context = getContext()
+        val power =
+            context.getSystemService(Context.POWER_SERVICE) as PowerManager
+
+        val result = JSObject()
+        result.put("overlay", Settings.canDrawOverlays(context))
+        result.put(
+            "battery",
+            power.isIgnoringBatteryOptimizations(context.packageName)
+        )
+        call.resolve(result)
+    }
+
+    private fun openSettings(call: PluginCall, action: String) {
+        try {
+            val intent = Intent(
+                action,
+                Uri.parse("package:" + getContext().packageName)
+            )
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            getContext().startActivity(intent)
+            call.resolve()
+        } catch (e: Exception) {
+            call.reject("تعذر فتح الإعدادات: " + e.message)
+        }
+    }
+
+    @PluginMethod
+    fun openOverlaySettings(call: PluginCall) {
+        openSettings(call, Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+    }
+
+    @PluginMethod
+    fun openBatterySettings(call: PluginCall) {
+        openSettings(
+            call,
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+        )
     }
 
     override fun handleOnDestroy() {
